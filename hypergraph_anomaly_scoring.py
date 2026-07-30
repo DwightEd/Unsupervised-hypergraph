@@ -100,3 +100,28 @@ def robust_threshold(scores: Sequence[float], *, mad_scale: float = 3.5) -> floa
 
     consistency_corrected_mad = 1.4826 * mad
     return center + mad_scale * consistency_corrected_mad
+
+
+def quantile_threshold(
+    scores: Sequence[float],
+    *,
+    quantile: float,
+) -> float:
+    """Estimate a label-free empirical-quantile threshold."""
+
+    values = sorted(_validated_scores(scores))
+    if not 0.0 < quantile < 1.0:
+        raise ValueError("quantile must be in (0, 1)")
+    if len(values) == 1:
+        return values[0]
+
+    position = (len(values) - 1) * quantile
+    lower_index = math.floor(position)
+    upper_index = math.ceil(position)
+    if lower_index == upper_index:
+        return values[lower_index]
+    upper_weight = position - lower_index
+    return (
+        values[lower_index] * (1.0 - upper_weight)
+        + values[upper_index] * upper_weight
+    )

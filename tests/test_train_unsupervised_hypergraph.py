@@ -1,69 +1,146 @@
 from pathlib import Path
 
 import torch
+from torch import nn
 
 from train_unsupervised_hypergraph import (
     build_prediction,
+    estimate_reference_distribution,
     fit_model,
+    fit_normalization_stats,
+    load_graph,
     normalize_graph,
     split_files,
 )
-from unsupervised_hypergraph import UnsupervisedHypergraphDetector
+from unsupervised_hypergraph import HyperCHARMEmbeddingAdapter
 
 
-def test_normalization_stays_finite_for_constant_features():
-    graph = {
-        "x": torch.ones(3, 4),
-        "he_attr": torch.ones(1, 3),
-        "y_token": torch.tensor([0.0, 1.0, 0.0]),
-    }
+class _Layer(nn.Module):
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.linear = nn.Linear(hidden_dim, hidden_dim)
+        self.norm = nn.LayerNorm(hidden_dim)
 
-    normalized = normalize_graph(graph)
-
-    assert torch.isfinite(normalized["x"]).all()
-    assert torch.isfinite(normalized["he_attr"]).all()
-    assert torch.equal(normalized["y_token"], graph["y_token"])
+    def forward(self, hidden, _graph):
+        return self.norm(hidden + torch.relu(self.linear(hidden)))
 
 
-def test_random_split_is_deterministic_and_label_free():
-    files = [Path(f"sample_{index}.pt") for index in range(10)]
+class _Model(nn.Module):
+    def __init__(self, node_dim=4, hidden_dim=8):
+        super().__init__()
+        self.in_proj = nn.Linear(node_dim, hidden_dim)
+        self.layers = nn.ModuleList([_Layer(hidden_dim)])
+        self.pred = nn.Sequential(nn.Linear(hidden_dim, 1))
 
-    train_a, val_a = split_files(files, val_ratio=0.2, seed=17)
-    train_b, val_b = split_files(files, val_ratio=0.2, seed=17)
-
-    assert train_a == train_b
-    assert val_a == val_b
-    assert len(train_a) == 8
-    assert len(val_a) == 2
-    assert set(train_a).isdisjoint(val_a)
+    def forward(self, graph):
+        hidden = torch.relu(self.in_proj(graph.x))
+        for layer in self.layers:
+            hidden = layer(hidden, graph)
+        return self.pred(hidden).flatten()
 
 
-def test_prediction_contains_all_supported_anomaly_granularities():
-    graph = {
-        "x": torch.randn(4, 4),
+def _graph(*, labels=True):
+    value = {
+        "x": torch.tensor(
+            [
+                [0.1, 0.2, 0.3, 0.4],
+                [0.2, 0.3, 0.4, 0.5],
+                [0.8, 0.7, 0.6, 0.5],
+                [0.9, 0.8, 0.7, 0.6],
+            ]
+        ),
         "he_incidence_index": torch.tensor(
             [[0, 1, 2, 1, 2, 3], [0, 0, 0, 1, 1, 1]],
             dtype=torch.long,
         ),
-        "he_attr": torch.randn(2, 3),
+        "he_attr": torch.tensor([[0.2, 0.4, 0.0], [0.3, 0.5, 1.0]]),
         "he_mark": torch.tensor([[1.0, 0.0], [0.0, 1.0]]),
         "he_member_counts": torch.tensor([3.0, 3.0]),
         "response_idx": 2,
     }
-    model = UnsupervisedHypergraphDetector(
-        node_dim=4,
-        hyperedge_attr_dim=3,
-        hyperedge_mark_dim=2,
-        hidden_dim=8,
-        num_layers=1,
+    if labels:
+        value["y_token"] = torch.tensor([0.0, 0.0, 1.0, 0.0])
+        value["response_label"] = 1
+        value["quality"] = "bad"
+    return value
+
+
+def _save_graphs(tmp_path: Path, count: int) -> list[Path]:
+    paths = []
+    for index in range(count):
+        graph = _graph()
+        graph["x"] = graph["x"] + index * 0.01
+        path = tmp_path / f"sample_{index}.pt"
+        torch.save(graph, path)
+        paths.append(path)
+    return paths
+
+
+def test_global_normalization_stays_finite_and_removes_labels(tmp_path):
+    path = tmp_path / "sample.pt"
+    graph = _graph()
+    graph["x"] = torch.ones(4, 4)
+    graph["he_attr"] = torch.ones(2, 3)
+    torch.save(graph, path)
+    stats = fit_normalization_stats([path])
+
+    normalized = normalize_graph(graph, stats)
+
+    assert torch.isfinite(normalized["x"]).all()
+    assert torch.isfinite(normalized["he_attr"]).all()
+    assert "y_token" not in normalized
+    assert "response_label" not in normalized
+    assert "quality" not in normalized
+
+
+def test_three_way_split_is_deterministic_and_label_free():
+    files = [Path(f"sample_{index}.pt") for index in range(10)]
+
+    split_a = split_files(
+        files,
+        val_ratio=0.2,
+        calibration_ratio=0.2,
+        seed=17,
+    )
+    split_b = split_files(
+        files,
+        val_ratio=0.2,
+        calibration_ratio=0.2,
+        seed=17,
     )
 
+    assert split_a == split_b
+    fit, validation, calibration = split_a
+    assert len(fit) == 6
+    assert len(validation) == 2
+    assert len(calibration) == 2
+    assert not (set(fit) & set(validation))
+    assert not (set(fit) & set(calibration))
+    assert not (set(validation) & set(calibration))
+
+
+def test_prediction_keeps_response_decision_separate_from_token_decisions(tmp_path):
+    paths = _save_graphs(tmp_path, 2)
+    stats = fit_normalization_stats(paths)
+    model = _Model()
+    adapter = HyperCHARMEmbeddingAdapter(model)
+    reference = estimate_reference_distribution(
+        adapter,
+        paths,
+        stats,
+        max_tokens=100,
+        seed=4,
+        epsilon=1e-2,
+    )
+    graph = load_graph(paths[0], stats)
+
     prediction = build_prediction(
-        model,
+        adapter,
         graph,
+        reference,
         sample_name="sample.pt",
         node_threshold=-1.0,
-        response_threshold=-1.0,
+        response_threshold=1e12,
         response_mode="max",
         top_k=3,
         min_segment_length=2,
@@ -75,47 +152,56 @@ def test_prediction_contains_all_supported_anomaly_granularities():
     assert prediction["segments"][0]["end"] == 3
     assert len(prediction["hyperedge_scores"]) == 2
     assert prediction["has_anomalous_node"] is True
-    assert prediction["is_anomalous_response"] is True
+    assert prediction["is_anomalous_response"] is False
+    adapter.close()
 
 
 def test_fit_model_runs_one_label_free_training_epoch(tmp_path):
-    graph = {
-        "x": torch.randn(4, 4),
-        "he_incidence_index": torch.tensor(
-            [[0, 1, 2, 1, 2, 3], [0, 0, 0, 1, 1, 1]],
-            dtype=torch.long,
-        ),
-        "he_attr": torch.rand(2, 3),
-        "he_mark": torch.tensor([[1.0, 0.0], [0.0, 1.0]]),
-        "he_member_counts": torch.tensor([3.0, 3.0]),
-        "response_idx": 2,
-        "y_token": torch.tensor([0.0, 0.0, 1.0, 1.0]),
-    }
-    first = tmp_path / "first.pt"
-    second = tmp_path / "second.pt"
-    torch.save(graph, first)
-    torch.save(graph, second)
-    model = UnsupervisedHypergraphDetector(
-        node_dim=4,
-        hyperedge_attr_dim=3,
-        hyperedge_mark_dim=2,
-        hidden_dim=8,
-        num_layers=1,
+    paths = _save_graphs(tmp_path, 3)
+    fit_files, val_files, _ = split_files(
+        paths,
+        val_ratio=1 / 3,
+        calibration_ratio=0.0,
+        seed=3,
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    stats = fit_normalization_stats(fit_files)
+    model = _Model()
+    for parameter in model.pred.parameters():
+        parameter.requires_grad_(False)
+    adapter = HyperCHARMEmbeddingAdapter(model)
+    reference = estimate_reference_distribution(
+        adapter,
+        fit_files,
+        stats,
+        max_tokens=100,
+        seed=3,
+        epsilon=1e-2,
+    )
+    optimizer = torch.optim.AdamW(
+        [parameter for parameter in model.parameters() if parameter.requires_grad],
+        lr=1e-3,
+    )
 
     history = fit_model(
-        model,
-        [first],
-        [second],
+        adapter,
+        fit_files,
+        val_files,
+        stats,
+        reference,
         optimizer,
         epochs=1,
         patience=1,
-        node_mask_ratio=0.5,
-        hyperedge_mask_ratio=0.5,
+        contamination=0.1,
+        corruption_ratio=0.5,
+        feature_noise_scale=0.1,
+        incidence_swap_ratio=0.5,
+        ranking_margin=1.0,
+        variance_floor=0.1,
         seed=13,
     )
 
     assert len(history) == 1
     assert history[0]["train_loss"] >= 0.0
     assert history[0]["val_loss"] >= 0.0
+    assert history[0]["train_ranking"] >= 0.0
+    adapter.close()

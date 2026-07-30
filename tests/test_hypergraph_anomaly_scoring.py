@@ -5,6 +5,7 @@ import pytest
 from hypergraph_anomaly_scoring import (
     aggregate_response_score,
     contiguous_anomaly_segments,
+    quantile_threshold,
     robust_threshold,
 )
 
@@ -72,6 +73,15 @@ def test_robust_threshold_handles_zero_mad_without_following_the_outlier():
     )
 
     assert 0.10 < threshold < 1.0
+
+
+def test_quantile_threshold_interpolates_without_labels():
+    threshold = quantile_threshold(
+        [0.0, 1.0, 2.0, 3.0],
+        quantile=0.75,
+    )
+
+    assert threshold == pytest.approx(2.25)
 
 
 def test_empty_response_is_rejected():

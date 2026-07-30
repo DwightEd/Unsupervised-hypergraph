@@ -1,4 +1,5 @@
 import json
+import sys
 
 import pytest
 import torch
@@ -7,6 +8,8 @@ from evaluate_unsupervised_predictions import (
     AlignmentError,
     average_precision_score,
     evaluate_predictions,
+    main,
+    render_evaluation_report,
     roc_auc_score,
 )
 
@@ -89,6 +92,12 @@ def test_evaluation_reports_response_token_and_per_task_metrics(tmp_path):
     assert set(result["by_task"]) == {"QA", "Summary"}
     assert result["alignment"]["evaluated"] == 2
 
+    report = render_evaluation_report(result)
+    assert "scope\tlevel\texamples\tpositives\tAUROC\tAUPR" in report
+    assert "overall\tresponse\t2\t1\t1.000000\t1.000000" in report
+    assert "overall\ttoken\t4\t1\t1.000000\t1.000000" in report
+    assert "evaluated_samples\t2" in report
+
 
 def test_evaluation_rejects_missing_predictions_by_default(tmp_path):
     graph_dir = tmp_path / "graphs"
@@ -157,3 +166,61 @@ def test_response_label_can_be_derived_from_response_tokens(tmp_path):
 
     assert result["response"]["positive_count"] == 1
     assert result["token"]["positive_count"] == 1
+
+
+def test_cli_writes_json_and_human_readable_report(tmp_path, monkeypatch):
+    graph_dir = tmp_path / "graphs"
+    graph_dir.mkdir()
+    predictions_path = tmp_path / "predictions.jsonl"
+    for index, label in enumerate((0.0, 1.0)):
+        sample_name = f"sample_{index}.pt"
+        torch.save(
+            {
+                "response_idx": 1,
+                "y_token": torch.tensor([0.0, label]),
+                "response_label": label,
+                "task_type": "QA",
+            },
+            graph_dir / sample_name,
+        )
+        _write_prediction(
+            predictions_path,
+            {
+                "sample": sample_name,
+                "response_idx": 1,
+                "node_threshold": 0.5,
+                "response_threshold": 0.5,
+                "node_scores": [0.0, 0.1 + 0.8 * label],
+                "response_score": 0.1 + 0.8 * label,
+                "is_anomalous_response": bool(label),
+            },
+        )
+
+    metrics_path = tmp_path / "metrics.json"
+    report_path = tmp_path / "report.txt"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate_unsupervised_predictions.py",
+            "--graph-dir",
+            str(graph_dir),
+            "--predictions",
+            str(predictions_path),
+            "--output",
+            str(metrics_path),
+            "--report-output",
+            str(report_path),
+        ],
+    )
+
+    main()
+
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    report = report_path.read_text(encoding="utf-8")
+    assert metrics["response"]["roc_auc"] == pytest.approx(1.0)
+    assert metrics["response"]["aupr"] == pytest.approx(1.0)
+    assert metrics["token"]["roc_auc"] == pytest.approx(1.0)
+    assert metrics["token"]["aupr"] == pytest.approx(1.0)
+    assert "AUROC\tAUPR" in report
+    assert "overall\tresponse\t2\t1\t1.000000\t1.000000" in report

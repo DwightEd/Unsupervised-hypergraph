@@ -394,6 +394,77 @@ def _print_summary(name: str, metrics: dict[str, Any]) -> None:
     )
 
 
+def render_evaluation_report(result: dict[str, Any]) -> str:
+    """Render a compact, human-readable held-out evaluation report."""
+
+    columns = (
+        "scope",
+        "level",
+        "examples",
+        "positives",
+        "AUROC",
+        "AUPR",
+        "F1",
+        "precision",
+        "recall",
+        "accuracy",
+    )
+    rows = ["\t".join(columns)]
+
+    def append_metrics(
+        scope: str,
+        level: str,
+        metrics: dict[str, Any],
+    ) -> None:
+        rows.append(
+            "\t".join(
+                (
+                    scope,
+                    level,
+                    str(metrics["num_examples"]),
+                    str(metrics["positive_count"]),
+                    _format_metric(metrics["roc_auc"]),
+                    _format_metric(metrics["aupr"]),
+                    _format_metric(metrics["f1"]),
+                    _format_metric(metrics["precision"]),
+                    _format_metric(metrics["recall"]),
+                    _format_metric(metrics["accuracy"]),
+                )
+            )
+        )
+
+    append_metrics("overall", "response", result["response"])
+    append_metrics("overall", "token", result["token"])
+    for task_name, task_result in result["by_task"].items():
+        append_metrics(task_name, "response", task_result["response"])
+        append_metrics(task_name, "token", task_result["token"])
+
+    alignment = result["alignment"]
+    node_thresholds = ", ".join(
+        _format_metric(value) for value in result["thresholds"]["node"]
+    )
+    response_thresholds = ", ".join(
+        _format_metric(value) for value in result["thresholds"]["response"]
+    )
+    return "\n".join(
+        (
+            "Unsupervised Hypergraph Hallucination Detection",
+            "Held-out RAGTruth test evaluation",
+            "Labels are used only for this post-hoc report, never for training, "
+            "checkpoint selection, calibration, or prediction.",
+            "",
+            *rows,
+            "",
+            f"node_thresholds\t{node_thresholds}",
+            f"response_thresholds\t{response_thresholds}",
+            f"graph_files\t{alignment['graph_files']}",
+            f"prediction_records\t{alignment['prediction_records']}",
+            f"evaluated_samples\t{alignment['evaluated']}",
+            "",
+        )
+    )
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -409,6 +480,11 @@ def _parse_args() -> argparse.Namespace:
         help="Defaults to evaluation_metrics.json beside the prediction file.",
     )
     parser.add_argument(
+        "--report-output",
+        type=Path,
+        help="Defaults to evaluation_report.txt beside the metrics JSON.",
+    )
+    parser.add_argument(
         "--allow-partial",
         action="store_true",
         help="Evaluate only matched graph/prediction pairs.",
@@ -419,6 +495,7 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
     output_path = args.output or args.predictions.parent / "evaluation_metrics.json"
+    report_path = args.report_output or output_path.with_name("evaluation_report.txt")
     result = evaluate_predictions(
         args.graph_dir,
         args.predictions,
@@ -429,6 +506,8 @@ def main() -> None:
         json.dumps(result, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(render_evaluation_report(result), encoding="utf-8")
 
     print(f"Evaluated {result['num_samples']} samples.")
     _print_summary("Response", result["response"])
@@ -436,6 +515,7 @@ def main() -> None:
     for task_name, task_result in result["by_task"].items():
         _print_summary(f"{task_name} response", task_result["response"])
     print(f"Saved metrics to {output_path}")
+    print(f"Saved report to {report_path}")
 
 
 if __name__ == "__main__":

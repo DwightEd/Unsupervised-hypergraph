@@ -144,7 +144,6 @@ def process_single_file(fname):
 
         if he_counter >= MAX_HE_PER_SAMPLE:
             break
-        break
 
     # assemble tensors
     if len(he_node_list) > 0:

@@ -1,4 +1,10 @@
-"""Unsupervised reconstruction and contrastive model for attention hypergraphs."""
+"""Label-free one-class anomaly detection on the original HyperCHARM model.
+
+This module deliberately does not define a hypergraph encoder.  Instead,
+``HyperCHARMEmbeddingAdapter`` observes the output of the last message-passing
+layer in ``train_hypergraph.HyperCHARM`` with a forward hook.  The original
+model class and its forward implementation therefore remain unchanged.
+"""
 
 from __future__ import annotations
 
@@ -13,48 +19,61 @@ from torch import nn
 from hypergraph_anomaly_scoring import aggregate_response_score
 
 
-def _mlp(input_dim: int, hidden_dim: int, output_dim: int) -> nn.Sequential:
-    return nn.Sequential(
-        nn.Linear(input_dim, hidden_dim),
-        nn.LayerNorm(hidden_dim),
-        nn.ReLU(),
-        nn.Linear(hidden_dim, output_dim),
-    )
-
-
 @dataclass
-class HypergraphOutput:
-    node_embedding: torch.Tensor
-    hyperedge_embedding: torch.Tensor
-    node_reconstruction: torch.Tensor
-    hyperedge_reconstruction: torch.Tensor
-    node_context: torch.Tensor
-    node_has_context: torch.Tensor
+class HypergraphData:
+    """Small label-free data container matching ``HyperCHARM.forward``."""
+
+    x: torch.Tensor
+    he_index: torch.Tensor
+    he_attr: torch.Tensor
+    he_mark: torch.Tensor
+    he_count: torch.Tensor
+    response_idx: int
+
+    def to(self, device: torch.device | str) -> "HypergraphData":
+        return HypergraphData(
+            x=self.x.to(device),
+            he_index=self.he_index.to(device),
+            he_attr=self.he_attr.to(device),
+            he_mark=self.he_mark.to(device),
+            he_count=self.he_count.to(device),
+            response_idx=self.response_idx,
+        )
+
+
+@dataclass(frozen=True)
+class ReferenceDistribution:
+    """Fixed robust center and per-dimension scale for one-class scoring."""
+
+    center: torch.Tensor
+    scale: torch.Tensor
+
+    def to(self, device: torch.device | str) -> "ReferenceDistribution":
+        return ReferenceDistribution(
+            center=self.center.to(device),
+            scale=self.scale.to(device),
+        )
 
 
 @dataclass(frozen=True)
 class LossWeights:
-    node_reconstruction: float = 1.0
-    hyperedge_reconstruction: float = 0.5
-    incidence_reconstruction: float = 1.0
-    contrastive: float = 0.2
+    """Weights for the robust one-class objective."""
+
+    core: float = 1.0
+    ranking: float = 1.0
+    consistency: float = 0.1
+    variance: float = 0.1
 
 
 @dataclass
 class UnsupervisedLoss:
     total: torch.Tensor
-    node_reconstruction: torch.Tensor
-    hyperedge_reconstruction: torch.Tensor
-    incidence_reconstruction: torch.Tensor
-    contrastive: torch.Tensor
-
-
-@dataclass(frozen=True)
-class AnomalyWeights:
-    node_reconstruction: float = 1.0
-    incidence_reconstruction: float = 1.0
-    context_mismatch: float = 0.5
-    hyperedge_reconstruction: float = 0.5
+    core: torch.Tensor
+    ranking: torch.Tensor
+    consistency: torch.Tensor
+    variance: torch.Tensor
+    clean_distance: torch.Tensor
+    corrupted_distance: torch.Tensor
 
 
 @dataclass
@@ -62,171 +81,44 @@ class HypergraphAnomalyScores:
     node: torch.Tensor
     hyperedge: torch.Tensor
     response: float
-    node_reconstruction: torch.Tensor
-    incidence_reconstruction: torch.Tensor
-    context_mismatch: torch.Tensor
-    hyperedge_reconstruction: torch.Tensor
 
 
-class HypergraphEncoderLayer(nn.Module):
-    """Node -> hyperedge -> node propagation matching the existing project."""
+class HyperCHARMEmbeddingAdapter(nn.Module):
+    """Expose original HyperCHARM embeddings without changing its source code.
 
-    def __init__(
-        self,
-        hidden_dim: int,
-        hyperedge_attr_dim: int,
-        hyperedge_mark_dim: int,
-    ) -> None:
+    The hook is read-only: it returns exactly the tensor produced by the final
+    original ``HyperCharm`` layer.  The original prediction head is still
+    executed by ``HyperCHARM.forward`` but is not used by the one-class loss.
+    """
+
+    def __init__(self, model: nn.Module) -> None:
         super().__init__()
-        self.hyperedge_mark_dim = hyperedge_mark_dim
-        self.node_to_edge = _mlp(
-            hidden_dim + hyperedge_mark_dim,
-            hidden_dim,
-            hidden_dim,
-        )
-        self.edge_update = _mlp(
-            hidden_dim + hyperedge_attr_dim,
-            hidden_dim,
-            hidden_dim,
-        )
-        self.edge_to_node = _mlp(hidden_dim, hidden_dim, hidden_dim)
-        self.node_norm = nn.LayerNorm(hidden_dim)
+        layers = getattr(model, "layers", None)
+        if layers is None or len(layers) == 0:
+            raise TypeError("model must expose at least one message-passing layer")
+        self.model = model
+        self._latest_embedding: torch.Tensor | None = None
+        self._hook = layers[-1].register_forward_hook(self._capture_embedding)
 
-    def forward(
+    def _capture_embedding(
         self,
-        nodes: torch.Tensor,
-        incidence_index: torch.Tensor,
-        hyperedge_attr: torch.Tensor,
-        member_counts: torch.Tensor,
-        hyperedge_mark: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        num_edges = hyperedge_attr.size(0)
-        if incidence_index.numel() == 0 or num_edges == 0:
-            empty_edges = nodes.new_zeros((num_edges, nodes.size(1)))
-            return nodes, empty_edges
-
-        node_ids, edge_ids = incidence_index
-        member_nodes = nodes[node_ids]
-        if self.hyperedge_mark_dim:
-            if hyperedge_mark is None:
-                marks = member_nodes.new_zeros(
-                    (member_nodes.size(0), self.hyperedge_mark_dim)
-                )
-            else:
-                marks = hyperedge_mark[edge_ids]
-            member_nodes = torch.cat([member_nodes, marks], dim=-1)
-
-        messages = self.node_to_edge(member_nodes)
-        edge_mean = nodes.new_zeros((num_edges, messages.size(1)))
-        edge_mean.index_add_(0, edge_ids, messages)
-        edge_mean = edge_mean / member_counts.clamp_min(1.0).unsqueeze(-1)
-        edges = self.edge_update(torch.cat([edge_mean, hyperedge_attr], dim=-1))
-
-        incoming = self.edge_to_node(edges[edge_ids])
-        node_update = torch.zeros_like(nodes)
-        node_update.index_add_(0, node_ids, incoming)
-        node_degree = torch.bincount(
-            node_ids,
-            minlength=nodes.size(0),
-        ).to(nodes.dtype)
-        node_update = node_update / node_degree.clamp_min(1.0).unsqueeze(-1)
-        return self.node_norm(nodes + F.relu(node_update)), edges
-
-
-class UnsupervisedHypergraphDetector(nn.Module):
-    """Shared encoder with reconstruction and node-context scoring heads."""
-
-    def __init__(
-        self,
-        node_dim: int,
-        hyperedge_attr_dim: int,
-        *,
-        hyperedge_mark_dim: int = 0,
-        hidden_dim: int = 128,
-        num_layers: int = 2,
+        _module: nn.Module,
+        _inputs: tuple[Any, ...],
+        output: Any,
     ) -> None:
-        super().__init__()
-        if node_dim <= 0 or hidden_dim <= 0 or num_layers <= 0:
-            raise ValueError("node_dim, hidden_dim and num_layers must be positive")
-        if hyperedge_attr_dim < 0 or hyperedge_mark_dim < 0:
-            raise ValueError("hyperedge dimensions must be non-negative")
+        if not torch.is_tensor(output) or output.ndim != 2:
+            raise TypeError("the final HyperCHARM layer must return a 2-D tensor")
+        self._latest_embedding = output
 
-        self.node_input = nn.Linear(node_dim, hidden_dim)
-        self.layers = nn.ModuleList(
-            HypergraphEncoderLayer(
-                hidden_dim,
-                hyperedge_attr_dim,
-                hyperedge_mark_dim,
-            )
-            for _ in range(num_layers)
-        )
-        self.node_decoder = _mlp(hidden_dim, hidden_dim, node_dim)
-        self.hyperedge_decoder = _mlp(
-            hidden_dim,
-            hidden_dim,
-            hyperedge_attr_dim,
-        )
-        self.incidence_node = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.incidence_edge = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.context_node = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.context_edge = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.hidden_dim = hidden_dim
+    def forward(self, graph: HypergraphData) -> torch.Tensor:
+        self._latest_embedding = None
+        _ = self.model(graph)
+        if self._latest_embedding is None:
+            raise RuntimeError("the HyperCHARM embedding hook did not run")
+        return self._latest_embedding
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        incidence_index: torch.Tensor,
-        hyperedge_attr: torch.Tensor,
-        member_counts: torch.Tensor,
-        hyperedge_mark: torch.Tensor | None = None,
-    ) -> HypergraphOutput:
-        nodes = F.relu(self.node_input(x))
-        edges = nodes.new_zeros((hyperedge_attr.size(0), self.hidden_dim))
-        for layer in self.layers:
-            nodes, edges = layer(
-                nodes,
-                incidence_index,
-                hyperedge_attr,
-                member_counts,
-                hyperedge_mark,
-            )
-
-        context = torch.zeros_like(nodes)
-        has_context = torch.zeros(nodes.size(0), dtype=torch.bool, device=x.device)
-        if incidence_index.numel() and edges.numel():
-            node_ids, edge_ids = incidence_index
-            context.index_add_(0, node_ids, edges[edge_ids])
-            degree = torch.bincount(node_ids, minlength=nodes.size(0))
-            has_context = degree > 0
-            context = context / degree.clamp_min(1).to(x.dtype).unsqueeze(-1)
-
-        return HypergraphOutput(
-            node_embedding=nodes,
-            hyperedge_embedding=edges,
-            node_reconstruction=self.node_decoder(nodes),
-            hyperedge_reconstruction=self.hyperedge_decoder(edges),
-            node_context=context,
-            node_has_context=has_context,
-        )
-
-    def incidence_logits(
-        self,
-        output: HypergraphOutput,
-        node_ids: torch.Tensor,
-        edge_ids: torch.Tensor,
-    ) -> torch.Tensor:
-        nodes = self.incidence_node(output.node_embedding[node_ids])
-        edges = self.incidence_edge(output.hyperedge_embedding[edge_ids])
-        return (nodes * edges).sum(dim=-1) / math.sqrt(self.hidden_dim)
-
-    def context_logits(
-        self,
-        nodes: torch.Tensor,
-        contexts: torch.Tensor,
-    ) -> torch.Tensor:
-        nodes = self.context_node(nodes)
-        contexts = self.context_edge(contexts)
-        return (nodes * contexts).sum(dim=-1) / math.sqrt(self.hidden_dim)
+    def close(self) -> None:
+        self._hook.remove()
 
 
 def _graph_value(graph: Any, key: str, default: Any = None) -> Any:
@@ -235,350 +127,487 @@ def _graph_value(graph: Any, key: str, default: Any = None) -> Any:
     return getattr(graph, key, default)
 
 
-def _prepare_graph(
-    model: nn.Module,
-    graph: Any,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    device = next(model.parameters()).device
-    x = _graph_value(graph, "x").detach().to(device=device, dtype=torch.float32)
-    incidence = _graph_value(graph, "he_incidence_index")
-    if incidence is None:
-        incidence = _graph_value(graph, "he_index")
-    incidence = incidence.detach().to(device=device, dtype=torch.long)
-    hyperedge_attr = (
-        _graph_value(graph, "he_attr")
+def _model_device(model: nn.Module) -> torch.device:
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return torch.device("cpu")
+
+
+def prepare_graph(model: nn.Module, graph: Any) -> HypergraphData:
+    """Create the exact label-free input consumed by the original model."""
+
+    device = _model_device(model)
+    raw_x = _graph_value(graph, "x")
+    raw_incidence = _graph_value(graph, "he_incidence_index")
+    if raw_incidence is None:
+        raw_incidence = _graph_value(graph, "he_index")
+    raw_edge_attr = _graph_value(graph, "he_attr")
+    raw_counts = _graph_value(graph, "he_member_counts")
+    if raw_counts is None:
+        raw_counts = _graph_value(graph, "he_count")
+    raw_marks = _graph_value(graph, "he_mark")
+    raw_response_idx = _graph_value(graph, "response_idx")
+
+    required = {
+        "x": raw_x,
+        "he_incidence_index/he_index": raw_incidence,
+        "he_attr": raw_edge_attr,
+        "he_member_counts/he_count": raw_counts,
+        "response_idx": raw_response_idx,
+    }
+    missing = [name for name, value in required.items() if value is None]
+    if missing:
+        raise KeyError("missing hypergraph fields: " + ", ".join(missing))
+
+    x = torch.as_tensor(raw_x).detach().to(device=device, dtype=torch.float32)
+    incidence = (
+        torch.as_tensor(raw_incidence)
         .detach()
-        .to(
-            device=device,
-            dtype=torch.float32,
-        )
+        .to(device=device, dtype=torch.long)
     )
-    member_counts = _graph_value(graph, "he_member_counts")
-    if member_counts is None:
-        member_counts = _graph_value(graph, "he_count")
-    member_counts = member_counts.detach().to(device=device, dtype=torch.float32)
-    hyperedge_mark = _graph_value(graph, "he_mark")
-    if hyperedge_mark is not None:
-        hyperedge_mark = hyperedge_mark.detach().to(
-            device=device,
-            dtype=torch.float32,
+    edge_attr = (
+        torch.as_tensor(raw_edge_attr)
+        .detach()
+        .to(device=device, dtype=torch.float32)
+    )
+    counts = (
+        torch.as_tensor(raw_counts)
+        .detach()
+        .to(device=device, dtype=torch.float32)
+        .flatten()
+    )
+    response_idx = int(torch.as_tensor(raw_response_idx).reshape(-1)[0].item())
+
+    if x.ndim != 2 or x.size(0) == 0:
+        raise ValueError("x must have shape [num_nodes, node_dim] with nodes")
+    if incidence.ndim != 2 or incidence.size(0) != 2:
+        raise ValueError("he_incidence_index must have shape [2, incidences]")
+    if edge_attr.ndim != 2:
+        raise ValueError("he_attr must have shape [num_edges, edge_dim]")
+    if counts.numel() != edge_attr.size(0):
+        raise ValueError("he_member_counts must have one value per hyperedge")
+    if not 0 <= response_idx < x.size(0):
+        raise ValueError("response_idx must point to a non-empty response")
+
+    if raw_marks is None:
+        marks = x.new_zeros((edge_attr.size(0), 2))
+    else:
+        marks = (
+            torch.as_tensor(raw_marks)
+            .detach()
+            .to(device=device, dtype=torch.float32)
         )
-    return x, incidence, hyperedge_attr, member_counts, hyperedge_mark
+    if marks.ndim != 2 or marks.shape != (edge_attr.size(0), 2):
+        raise ValueError("he_mark must have shape [num_edges, 2]")
+
+    if incidence.numel():
+        if int(incidence[0].min()) < 0 or int(incidence[0].max()) >= x.size(0):
+            raise ValueError("incidence contains an invalid node id")
+        if (
+            int(incidence[1].min()) < 0
+            or int(incidence[1].max()) >= edge_attr.size(0)
+        ):
+            raise ValueError("incidence contains an invalid hyperedge id")
+
+    return HypergraphData(
+        x=x,
+        he_index=incidence,
+        he_attr=edge_attr,
+        he_mark=marks,
+        he_count=counts,
+        response_idx=response_idx,
+    )
 
 
-def _masked_rows(
-    values: torch.Tensor,
+def robust_reference_distribution(
+    embeddings: torch.Tensor,
+    *,
+    epsilon: float = 1e-3,
+) -> ReferenceDistribution:
+    """Fit a coordinate-wise median/MAD reference without labels."""
+
+    if embeddings.ndim != 2 or embeddings.size(0) == 0:
+        raise ValueError("embeddings must have shape [tokens, dimensions]")
+    if epsilon <= 0:
+        raise ValueError("epsilon must be positive")
+    values = embeddings.detach().to(dtype=torch.float32)
+    center = values.median(dim=0).values
+    mad = (values - center).abs().median(dim=0).values * 1.4826
+    standard_deviation = values.std(dim=0, unbiased=False)
+    scale = torch.where(mad > epsilon, mad, standard_deviation)
+    scale = scale.clamp_min(epsilon)
+    return ReferenceDistribution(center=center, scale=scale)
+
+
+def one_class_distance(
+    embeddings: torch.Tensor,
+    reference: ReferenceDistribution,
+) -> torch.Tensor:
+    """Return the mean squared robust z-distance for every node."""
+
+    reference = reference.to(embeddings.device)
+    if embeddings.ndim != 2:
+        raise ValueError("embeddings must be a 2-D tensor")
+    if embeddings.size(1) != reference.center.numel():
+        raise ValueError("embedding and reference dimensions do not match")
+    standardized = (embeddings - reference.center) / reference.scale
+    return standardized.square().mean(dim=-1)
+
+
+def _cpu_randperm(size: int, generator: torch.Generator | None) -> torch.Tensor:
+    return torch.randperm(size, generator=generator, device="cpu")
+
+
+def _degree_matched_donor(
+    node: int,
+    response_nodes: torch.Tensor,
+    degrees: torch.Tensor,
+    generator: torch.Generator | None,
+) -> int:
+    candidates = response_nodes[response_nodes != node]
+    if candidates.numel() == 0:
+        return node
+    degree_gap = (degrees[candidates] - degrees[node]).abs()
+    position_gap = (candidates - node).abs().to(degree_gap.dtype)
+    ordering = torch.argsort(degree_gap * (response_nodes.numel() + 1) + position_gap)
+    shortlist = candidates[ordering[: min(8, candidates.numel())]]
+    choice = int(
+        torch.randint(
+            shortlist.numel(),
+            (),
+            generator=generator,
+            device="cpu",
+        ).item()
+    )
+    return int(shortlist[choice].item())
+
+
+def _causal_degree_preserving_swaps(
+    incidence: torch.Tensor,
+    selected_nodes: torch.Tensor,
+    response_idx: int,
     ratio: float,
     generator: torch.Generator | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if not 0.0 <= ratio <= 1.0:
-        raise ValueError("mask ratios must be between zero and one")
-    mask = torch.zeros(values.size(0), dtype=torch.bool, device=values.device)
-    if values.size(0) and ratio > 0.0:
-        count = max(1, round(values.size(0) * ratio))
-        indices = torch.randperm(
-            values.size(0),
+    """Swap bipartite edge endpoints while preserving all node/edge degrees."""
+
+    changed_nodes = torch.zeros(
+        int(incidence[0].max().item()) + 1 if incidence.numel() else 0,
+        dtype=torch.bool,
+        device=incidence.device,
+    )
+    if incidence.numel() == 0 or ratio == 0.0:
+        return incidence.clone(), changed_nodes
+
+    swapped = incidence.clone()
+    nodes_cpu = swapped[0].detach().cpu()
+    edges_cpu = swapped[1].detach().cpu()
+    num_edges = int(edges_cpu.max().item()) + 1
+    edge_centers = torch.full((num_edges,), -1, dtype=torch.long)
+    edge_centers.scatter_reduce_(
+        0,
+        edges_cpu,
+        nodes_cpu,
+        reduce="amax",
+        include_self=True,
+    )
+    pair_set = set(zip(nodes_cpu.tolist(), edges_cpu.tolist()))
+    historical_members = nodes_cpu < edge_centers[edges_cpu]
+    candidate_positions = torch.nonzero(
+        torch.isin(nodes_cpu, selected_nodes.detach().cpu())
+        & historical_members,
+        as_tuple=False,
+    ).flatten()
+    if candidate_positions.numel() == 0:
+        return swapped, changed_nodes
+
+    swap_count = max(1, round(candidate_positions.numel() * ratio))
+    candidate_positions = candidate_positions[
+        _cpu_randperm(candidate_positions.numel(), generator)[:swap_count]
+    ]
+    response_positions = torch.nonzero(
+        (nodes_cpu >= response_idx) & historical_members,
+        as_tuple=False,
+    ).flatten()
+
+    for first_position_tensor in candidate_positions:
+        first_position = int(first_position_tensor.item())
+        first_node = int(nodes_cpu[first_position].item())
+        first_edge = int(edges_cpu[first_position].item())
+        if response_positions.numel() < 2:
+            continue
+        attempts = _cpu_randperm(response_positions.numel(), generator)
+        for attempt in attempts[: min(64, attempts.numel())]:
+            second_position = int(response_positions[int(attempt)].item())
+            if second_position == first_position:
+                continue
+            second_node = int(nodes_cpu[second_position].item())
+            second_edge = int(edges_cpu[second_position].item())
+            if first_node == second_node or first_edge == second_edge:
+                continue
+            if first_node > int(edge_centers[second_edge]):
+                continue
+            if second_node > int(edge_centers[first_edge]):
+                continue
+            if (first_node, second_edge) in pair_set:
+                continue
+            if (second_node, first_edge) in pair_set:
+                continue
+
+            pair_set.remove((first_node, first_edge))
+            pair_set.remove((second_node, second_edge))
+            pair_set.add((first_node, second_edge))
+            pair_set.add((second_node, first_edge))
+            edges_cpu[first_position] = second_edge
+            edges_cpu[second_position] = first_edge
+            changed_nodes[first_node] = True
+            changed_nodes[second_node] = True
+            break
+
+    swapped[1] = edges_cpu.to(swapped.device)
+    return swapped, changed_nodes
+
+
+def corrupt_hypergraph(
+    graph: HypergraphData,
+    *,
+    corruption_ratio: float = 0.15,
+    feature_noise_scale: float = 0.10,
+    incidence_swap_ratio: float = 0.25,
+    generator: torch.Generator | None = None,
+) -> tuple[HypergraphData, torch.Tensor, torch.Tensor]:
+    """Create synthetic contextual/structural anomalies without label access."""
+
+    if not 0.0 < corruption_ratio <= 1.0:
+        raise ValueError("corruption_ratio must be in (0, 1]")
+    if feature_noise_scale < 0:
+        raise ValueError("feature_noise_scale must be non-negative")
+    if not 0.0 <= incidence_swap_ratio <= 1.0:
+        raise ValueError("incidence_swap_ratio must be in [0, 1]")
+
+    num_nodes = graph.x.size(0)
+    response_nodes_cpu = torch.arange(graph.response_idx, num_nodes, device="cpu")
+    selected_count = max(1, round(response_nodes_cpu.numel() * corruption_ratio))
+    selected_cpu = response_nodes_cpu[
+        _cpu_randperm(response_nodes_cpu.numel(), generator)[:selected_count]
+    ]
+    selected = selected_cpu.to(graph.x.device)
+
+    corrupted_x = graph.x.clone()
+    feature_changed = torch.zeros(
+        num_nodes,
+        dtype=torch.bool,
+        device=graph.x.device,
+    )
+    degrees_cpu = torch.bincount(
+        graph.he_index[0].detach().cpu(),
+        minlength=num_nodes,
+    ).to(torch.float32)
+    feature_scale = graph.x.detach().std(dim=0, unbiased=False).clamp_min(1e-2)
+    for node_tensor in selected_cpu:
+        node = int(node_tensor.item())
+        donor = _degree_matched_donor(
+            node,
+            response_nodes_cpu,
+            degrees_cpu,
+            generator,
+        )
+        noise = torch.randn(
+            graph.x.size(1),
             generator=generator,
             device="cpu",
-        )[:count].to(values.device)
-        mask[indices] = True
-    masked = values.clone()
-    masked[mask] = 0.0
-    return masked, mask
+            dtype=torch.float32,
+        ).to(graph.x.device)
+        corrupted_x[node] = (
+            graph.x[donor] + feature_noise_scale * feature_scale * noise
+        )
+        feature_changed[node] = not torch.equal(
+            corrupted_x[node],
+            graph.x[node],
+        )
 
-
-def _negative_incidence_pairs(
-    num_nodes: int,
-    num_edges: int,
-    incidence_index: torch.Tensor,
-    generator: torch.Generator | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    device = incidence_index.device
-    positive_pairs = {
-        (int(node), int(edge))
-        for node, edge in incidence_index.detach().cpu().t().tolist()
-    }
-    available = num_nodes * num_edges - len(positive_pairs)
-    target = min(len(positive_pairs), available)
-    if target <= 0:
-        empty = torch.zeros(0, dtype=torch.long, device=device)
-        return empty, empty
-
-    negatives: set[tuple[int, int]] = set()
-    attempts = 0
-    max_attempts = max(100, target * 20)
-    while len(negatives) < target and attempts < max_attempts:
-        node = int(torch.randint(num_nodes, (), generator=generator).item())
-        edge = int(torch.randint(num_edges, (), generator=generator).item())
-        pair = (node, edge)
-        if pair not in positive_pairs:
-            negatives.add(pair)
-        attempts += 1
-
-    if len(negatives) < target:
-        for node in range(num_nodes):
-            for edge in range(num_edges):
-                pair = (node, edge)
-                if pair not in positive_pairs:
-                    negatives.add(pair)
-                if len(negatives) == target:
-                    break
-            if len(negatives) == target:
-                break
-
-    pairs = sorted(negatives)
-    return (
-        torch.tensor([pair[0] for pair in pairs], device=device),
-        torch.tensor([pair[1] for pair in pairs], device=device),
+    swapped_incidence, structurally_changed = _causal_degree_preserving_swaps(
+        graph.he_index,
+        selected_cpu,
+        graph.response_idx,
+        incidence_swap_ratio,
+        generator,
     )
+    corruption_mask = feature_changed
+    if structurally_changed.numel():
+        corruption_mask[: structurally_changed.numel()] |= structurally_changed
+    corruption_mask[: graph.response_idx] = False
+
+    # A changed node influences every member of its incident hyperedges in the
+    # original HyperCHARM aggregation.  Those one-hop nodes must not be treated
+    # as an unchanged consistency target.
+    influence_mask = corruption_mask.clone()
+    if graph.he_index.numel() and corruption_mask.any():
+        original_nodes, original_edges = graph.he_index
+        swapped_nodes, swapped_edges = swapped_incidence
+        affected_edges = torch.zeros(
+            graph.he_attr.size(0),
+            dtype=torch.bool,
+            device=graph.x.device,
+        )
+        affected_edges[original_edges[corruption_mask[original_nodes]]] = True
+        swapped_positions = original_edges != swapped_edges
+        if swapped_positions.any():
+            affected_edges[original_edges[swapped_positions]] = True
+            affected_edges[swapped_edges[swapped_positions]] = True
+        influence_mask[original_nodes[affected_edges[original_edges]]] = True
+        influence_mask[swapped_nodes[affected_edges[swapped_edges]]] = True
+    influence_mask[: graph.response_idx] = False
+
+    corrupted = HypergraphData(
+        x=corrupted_x,
+        he_index=swapped_incidence,
+        he_attr=graph.he_attr,
+        he_mark=graph.he_mark,
+        he_count=graph.he_count,
+        response_idx=graph.response_idx,
+    )
+    return corrupted, corruption_mask, influence_mask
+
+
+def _trimmed_core_mask(distances: torch.Tensor, contamination: float) -> torch.Tensor:
+    if not 0.0 <= contamination < 0.5:
+        raise ValueError("contamination must be in [0, 0.5)")
+    keep_count = max(1, math.ceil(distances.numel() * (1.0 - contamination)))
+    kept = torch.topk(
+        distances.detach(),
+        k=keep_count,
+        largest=False,
+    ).indices
+    mask = torch.zeros_like(distances, dtype=torch.bool)
+    mask[kept] = True
+    return mask
 
 
 def compute_unsupervised_objective(
-    model: UnsupervisedHypergraphDetector,
+    adapter: HyperCHARMEmbeddingAdapter,
     graph: Any,
+    reference: ReferenceDistribution,
     *,
-    node_mask_ratio: float = 0.15,
-    hyperedge_mask_ratio: float = 0.15,
+    contamination: float = 0.10,
+    corruption_ratio: float = 0.15,
+    feature_noise_scale: float = 0.10,
+    incidence_swap_ratio: float = 0.25,
+    ranking_margin: float = 1.0,
+    variance_floor: float = 0.25,
     weights: LossWeights | None = None,
     generator: torch.Generator | None = None,
 ) -> UnsupervisedLoss:
-    """Compute label-free denoising, incidence, and local-context objectives."""
+    """Compute robust Deep-SVDD plus structure-preserving corruption ranking."""
+
+    if ranking_margin < 0 or variance_floor < 0:
+        raise ValueError("ranking_margin and variance_floor must be non-negative")
     weights = weights or LossWeights()
-    x, incidence, edge_attr, counts, edge_mark = _prepare_graph(model, graph)
-    masked_x, node_mask = _masked_rows(x, node_mask_ratio, generator)
-    masked_edge_attr, edge_mask = _masked_rows(
-        edge_attr,
-        hyperedge_mask_ratio,
-        generator,
+    data = prepare_graph(adapter, graph)
+    clean_embedding = adapter(data)
+    clean_distance = one_class_distance(clean_embedding, reference)
+    response_slice = slice(data.response_idx, data.x.size(0))
+    response_distance = clean_distance[response_slice]
+    core_mask = _trimmed_core_mask(response_distance, contamination)
+    core_loss = response_distance[core_mask].mean()
+
+    corrupted_graph, corruption_mask, influence_mask = corrupt_hypergraph(
+        data,
+        corruption_ratio=corruption_ratio,
+        feature_noise_scale=feature_noise_scale,
+        incidence_swap_ratio=incidence_swap_ratio,
+        generator=generator,
     )
-    output = model(masked_x, incidence, masked_edge_attr, counts, edge_mark)
+    corrupted_embedding = adapter(corrupted_graph)
+    corrupted_distance = one_class_distance(corrupted_embedding, reference)
+    if corruption_mask.any():
+        ranking_loss = F.softplus(
+            ranking_margin
+            + clean_distance[corruption_mask].detach()
+            - corrupted_distance[corruption_mask]
+        ).mean()
+    else:
+        ranking_loss = core_loss.new_zeros(())
 
-    node_error = (output.node_reconstruction - x).pow(2).mean(dim=-1)
-    node_loss = node_error[node_mask].mean() if node_mask.any() else node_error.mean()
-
-    zero = node_loss.new_zeros(())
-    if edge_attr.size(0):
-        edge_error = (output.hyperedge_reconstruction - edge_attr).pow(2).mean(dim=-1)
-        edge_loss = (
-            edge_error[edge_mask].mean() if edge_mask.any() else edge_error.mean()
+    stable_mask = torch.zeros(data.x.size(0), dtype=torch.bool, device=data.x.device)
+    stable_mask[data.response_idx :] = True
+    stable_mask &= ~influence_mask
+    standardized_clean = (
+        clean_embedding - reference.center.to(clean_embedding.device)
+    ) / reference.scale.to(clean_embedding.device)
+    standardized_corrupted = (
+        corrupted_embedding - reference.center.to(clean_embedding.device)
+    ) / reference.scale.to(clean_embedding.device)
+    if stable_mask.any():
+        consistency_loss = F.smooth_l1_loss(
+            standardized_corrupted[stable_mask],
+            standardized_clean[stable_mask].detach(),
         )
     else:
-        edge_loss = zero
+        consistency_loss = core_loss.new_zeros(())
 
-    if incidence.numel() and output.hyperedge_embedding.size(0):
-        positive_logits = model.incidence_logits(output, incidence[0], incidence[1])
-        positive_loss = F.binary_cross_entropy_with_logits(
-            positive_logits,
-            torch.ones_like(positive_logits),
-        )
-        negative_nodes, negative_edges = _negative_incidence_pairs(
-            x.size(0),
-            edge_attr.size(0),
-            incidence,
-            generator,
-        )
-        if negative_nodes.numel():
-            negative_logits = model.incidence_logits(
-                output,
-                negative_nodes,
-                negative_edges,
-            )
-            negative_loss = F.binary_cross_entropy_with_logits(
-                negative_logits,
-                torch.zeros_like(negative_logits),
-            )
-            incidence_loss = 0.5 * (positive_loss + negative_loss)
-        else:
-            incidence_loss = positive_loss
+    core_embedding = standardized_clean[response_slice][core_mask]
+    if core_embedding.size(0) >= 2 and variance_floor > 0:
+        dimension_std = core_embedding.std(dim=0, unbiased=False)
+        variance_loss = F.relu(variance_floor - dimension_std).square().mean()
     else:
-        incidence_loss = zero
-
-    valid_nodes = torch.nonzero(output.node_has_context, as_tuple=False).flatten()
-    if valid_nodes.numel() >= 2:
-        node_embeddings = output.node_embedding[valid_nodes]
-        contexts = output.node_context[valid_nodes]
-        shift = int(
-            torch.randint(
-                1,
-                valid_nodes.numel(),
-                (),
-                generator=generator,
-            ).item()
-        )
-        positive_logits = model.context_logits(node_embeddings, contexts)
-        negative_logits = model.context_logits(
-            node_embeddings,
-            contexts.roll(shift, dims=0),
-        )
-        contrastive_loss = 0.5 * (
-            F.binary_cross_entropy_with_logits(
-                positive_logits,
-                torch.ones_like(positive_logits),
-            )
-            + F.binary_cross_entropy_with_logits(
-                negative_logits,
-                torch.zeros_like(negative_logits),
-            )
-        )
-    else:
-        contrastive_loss = zero
+        variance_loss = core_loss.new_zeros(())
 
     total = (
-        weights.node_reconstruction * node_loss
-        + weights.hyperedge_reconstruction * edge_loss
-        + weights.incidence_reconstruction * incidence_loss
-        + weights.contrastive * contrastive_loss
+        weights.core * core_loss
+        + weights.ranking * ranking_loss
+        + weights.consistency * consistency_loss
+        + weights.variance * variance_loss
     )
     return UnsupervisedLoss(
         total=total,
-        node_reconstruction=node_loss,
-        hyperedge_reconstruction=edge_loss,
-        incidence_reconstruction=incidence_loss,
-        contrastive=contrastive_loss,
+        core=core_loss,
+        ranking=ranking_loss,
+        consistency=consistency_loss,
+        variance=variance_loss,
+        clean_distance=response_distance,
+        corrupted_distance=corrupted_distance[corruption_mask],
     )
-
-
-def _masked_reconstruction_errors(
-    model: UnsupervisedHypergraphDetector,
-    x: torch.Tensor,
-    incidence: torch.Tensor,
-    edge_attr: torch.Tensor,
-    counts: torch.Tensor,
-    edge_mark: torch.Tensor | None,
-    folds: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if folds <= 0:
-        raise ValueError("reconstruction_folds must be positive")
-
-    node_errors = x.new_zeros(x.size(0))
-    node_fold_count = min(folds, max(1, x.size(0)))
-    node_partition = torch.arange(x.size(0), device=x.device) % node_fold_count
-    for fold in range(node_fold_count):
-        mask = node_partition == fold
-        masked_x = x.clone()
-        masked_x[mask] = 0.0
-        masked_output = model(masked_x, incidence, edge_attr, counts, edge_mark)
-        node_errors[mask] = (
-            (masked_output.node_reconstruction[mask] - x[mask]).pow(2).mean(dim=-1)
-        )
-
-    edge_errors = x.new_zeros(edge_attr.size(0))
-    if edge_attr.size(0) and edge_attr.size(1):
-        edge_fold_count = min(folds, edge_attr.size(0))
-        edge_partition = (
-            torch.arange(edge_attr.size(0), device=x.device) % edge_fold_count
-        )
-        for fold in range(edge_fold_count):
-            mask = edge_partition == fold
-            masked_edge_attr = edge_attr.clone()
-            masked_edge_attr[mask] = 0.0
-            masked_output = model(
-                x,
-                incidence,
-                masked_edge_attr,
-                counts,
-                edge_mark,
-            )
-            edge_errors[mask] = (
-                (masked_output.hyperedge_reconstruction[mask] - edge_attr[mask])
-                .pow(2)
-                .mean(dim=-1)
-            )
-    return node_errors, edge_errors
 
 
 @torch.no_grad()
 def score_hypergraph(
-    model: UnsupervisedHypergraphDetector,
+    adapter: HyperCHARMEmbeddingAdapter,
     graph: Any,
+    reference: ReferenceDistribution,
     *,
-    weights: AnomalyWeights | None = None,
     response_mode: str = "topk_mean",
     top_k: int = 3,
-    reconstruction_folds: int = 4,
 ) -> HypergraphAnomalyScores:
-    """Return token, hyperedge, and response anomaly scores without labels."""
-    weights = weights or AnomalyWeights()
-    was_training = model.training
-    model.eval()
-    x, incidence, edge_attr, counts, edge_mark = _prepare_graph(model, graph)
-    output = model(x, incidence, edge_attr, counts, edge_mark)
+    """Use the same one-class distance for training and inference."""
 
-    node_reconstruction, edge_reconstruction = _masked_reconstruction_errors(
-        model,
-        x,
-        incidence,
-        edge_attr,
-        counts,
-        edge_mark,
-        reconstruction_folds,
-    )
-    incidence_by_node = x.new_zeros(x.size(0))
-    incidence_by_edge = x.new_zeros(edge_attr.size(0))
+    was_training = adapter.training
+    adapter.eval()
+    data = prepare_graph(adapter, graph)
+    embeddings = adapter(data)
+    node_scores = one_class_distance(embeddings, reference)
 
-    if incidence.numel() and output.hyperedge_embedding.size(0):
-        incidence_error = F.softplus(
-            -model.incidence_logits(output, incidence[0], incidence[1])
-        )
-        incidence_by_node.index_add_(0, incidence[0], incidence_error)
-        node_degree = torch.bincount(incidence[0], minlength=x.size(0))
-        incidence_by_node /= node_degree.clamp_min(1).to(x.dtype)
+    edge_scores = node_scores.new_zeros(data.he_attr.size(0))
+    if data.he_index.numel():
+        nodes, edges = data.he_index
+        edge_scores.index_add_(0, edges, node_scores[nodes])
+        observed_counts = torch.bincount(
+            edges,
+            minlength=data.he_attr.size(0),
+        ).to(node_scores.dtype)
+        edge_scores /= observed_counts.clamp_min(1.0)
 
-        incidence_by_edge.index_add_(0, incidence[1], incidence_error)
-        incidence_by_edge /= counts.clamp_min(1.0)
-
-    context_mismatch = torch.ones(x.size(0), device=x.device)
-    valid = output.node_has_context
-    if valid.any():
-        context_logits = model.context_logits(
-            output.node_embedding[valid],
-            output.node_context[valid],
-        )
-        context_mismatch[valid] = F.softplus(-context_logits)
-
-    node_scores = (
-        weights.node_reconstruction * node_reconstruction
-        + weights.incidence_reconstruction * incidence_by_node
-        + weights.context_mismatch * context_mismatch
-    )
-
-    if edge_attr.size(0):
-        member_node_error = x.new_zeros(edge_attr.size(0))
-        if incidence.numel():
-            member_node_error.index_add_(
-                0,
-                incidence[1],
-                node_reconstruction[incidence[0]],
-            )
-            member_node_error /= counts.clamp_min(1.0)
-        hyperedge_scores = (
-            weights.hyperedge_reconstruction * edge_reconstruction
-            + weights.incidence_reconstruction * incidence_by_edge
-            + weights.node_reconstruction * member_node_error
-        )
-    else:
-        hyperedge_scores = x.new_zeros(0)
-
-    response_idx = _graph_value(graph, "response_idx")
-    if torch.is_tensor(response_idx):
-        response_idx = int(response_idx.reshape(-1)[0].item())
-    else:
-        response_idx = int(response_idx)
     response_score = aggregate_response_score(
         node_scores.detach().cpu().tolist(),
-        response_idx,
+        data.response_idx,
         mode=response_mode,
         top_k=top_k,
     )
-
     if was_training:
-        model.train()
+        adapter.train()
     return HypergraphAnomalyScores(
         node=node_scores,
-        hyperedge=hyperedge_scores,
+        hyperedge=edge_scores,
         response=response_score,
-        node_reconstruction=node_reconstruction,
-        incidence_reconstruction=incidence_by_node,
-        context_mismatch=context_mismatch,
-        hyperedge_reconstruction=edge_reconstruction,
     )

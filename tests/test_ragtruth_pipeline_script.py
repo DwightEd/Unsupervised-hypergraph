@@ -21,6 +21,12 @@ def test_pipeline_builds_train_and_test_graphs_before_training_detector():
     assert "--system-prompt" not in script
     assert script.count("--fail-fast") == 2
     assert "full_context" in script
+    assert "--contamination 0.10" in script
+    assert "--incidence-swap-ratio 0.25" in script
+    assert "--node-quantile 0.99" in script
+    assert "--response-quantile 0.95" in script
+    assert "--node-mask-ratio" not in script
+    assert "--hyperedge-mask-ratio" not in script
 
 
 def test_pipeline_is_resumable_and_stops_when_a_stage_fails():
@@ -47,4 +53,7 @@ def test_pipeline_evaluates_predictions_after_detector_training():
     assert detector_training < evaluation
     assert '--graph-dir "$HG_ROOT/test"' in script
     assert '--predictions "$RUN_ROOT/predictions.jsonl"' in script
-    assert '--output "$RUN_ROOT/evaluation_metrics.json"' in script
+    assert '--output "$METRICS_PATH"' in script
+    assert '--report-output "$REPORT_PATH"' in script
+    assert 'REPORT_PATH="${REPORT_PATH:-$RUN_ROOT/evaluation_report.txt}"' in script
+    assert 'cat "$REPORT_PATH"' in script

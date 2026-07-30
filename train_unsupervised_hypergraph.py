@@ -1,4 +1,4 @@
-"""Train label-free anomaly detection on the project's saved attention hypergraphs."""
+"""Train the original HyperCHARM with a label-free one-class objective."""
 
 from __future__ import annotations
 
@@ -7,65 +7,335 @@ import copy
 import json
 import math
 import random
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
+from torch import nn
 
 from hypergraph_anomaly_scoring import (
     contiguous_anomaly_segments,
-    robust_threshold,
+    quantile_threshold,
 )
 from unsupervised_hypergraph import (
+    HyperCHARMEmbeddingAdapter,
     LossWeights,
-    UnsupervisedHypergraphDetector,
+    ReferenceDistribution,
     compute_unsupervised_objective,
+    prepare_graph,
+    robust_reference_distribution,
     score_hypergraph,
 )
 
 
-def _standardize(values: torch.Tensor) -> torch.Tensor:
-    if not values.numel():
-        return values
-    mean = values.mean(dim=0, keepdim=True)
-    std = values.std(dim=0, keepdim=True, unbiased=False)
-    return (values - mean) / std.clamp_min(1e-6)
+@dataclass(frozen=True)
+class NormalizationStats:
+    """Feature statistics fitted on the label-free fit split only."""
+
+    node_mean: torch.Tensor
+    node_scale: torch.Tensor
+    hyperedge_mean: torch.Tensor
+    hyperedge_scale: torch.Tensor
+
+    def as_dict(self) -> dict[str, list[float]]:
+        return {
+            "node_mean": self.node_mean.tolist(),
+            "node_scale": self.node_scale.tolist(),
+            "hyperedge_mean": self.hyperedge_mean.tolist(),
+            "hyperedge_scale": self.hyperedge_scale.tolist(),
+        }
 
 
-def normalize_graph(graph: dict[str, Any]) -> dict[str, Any]:
-    """Clone and normalize the fields consumed by the unsupervised model."""
-    normalized = dict(graph)
-    x = graph["x"].detach().clone().to(torch.float32).clamp(-5.0, 5.0)
-    edge_attr = graph["he_attr"].detach().clone().to(torch.float32).clamp(0.0, 1.0)
-    normalized["x"] = _standardize(x)
-    normalized["he_attr"] = _standardize(edge_attr)
+def _label_free_fields(graph: dict[str, Any]) -> dict[str, Any]:
+    """Return a strict whitelist so labels cannot enter the training path."""
+
+    incidence = graph.get("he_incidence_index", graph.get("he_index"))
+    counts = graph.get("he_member_counts", graph.get("he_count"))
+    values = {
+        "x": graph.get("x"),
+        "he_incidence_index": incidence,
+        "he_attr": graph.get("he_attr"),
+        "he_mark": graph.get("he_mark"),
+        "he_member_counts": counts,
+        "response_idx": graph.get("response_idx"),
+    }
+    missing = [key for key, value in values.items() if value is None and key != "he_mark"]
+    if missing:
+        raise KeyError("missing hypergraph fields: " + ", ".join(missing))
+    return values
+
+
+def load_raw_graph(path: Path) -> dict[str, Any]:
+    graph = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(graph, dict):
+        raise TypeError(f"{path} does not contain a hypergraph dictionary")
+    return _label_free_fields(graph)
+
+
+def _streaming_feature_stats(
+    files: list[Path],
+) -> NormalizationStats:
+    if not files:
+        raise ValueError("normalization requires at least one fit file")
+
+    node_sum: torch.Tensor | None = None
+    node_square_sum: torch.Tensor | None = None
+    edge_sum: torch.Tensor | None = None
+    edge_square_sum: torch.Tensor | None = None
+    node_count = 0
+    edge_count = 0
+
+    for path in files:
+        graph = load_raw_graph(path)
+        x = torch.as_tensor(graph["x"], dtype=torch.float64).clamp(-5.0, 5.0)
+        edge_attr = torch.as_tensor(
+            graph["he_attr"],
+            dtype=torch.float64,
+        ).clamp(0.0, 1.0)
+        if x.ndim != 2 or edge_attr.ndim != 2:
+            raise ValueError(f"{path}: x and he_attr must be 2-D")
+
+        if node_sum is None:
+            node_sum = torch.zeros(x.size(1), dtype=torch.float64)
+            node_square_sum = torch.zeros_like(node_sum)
+        if edge_sum is None:
+            edge_sum = torch.zeros(edge_attr.size(1), dtype=torch.float64)
+            edge_square_sum = torch.zeros_like(edge_sum)
+        if x.size(1) != node_sum.numel():
+            raise ValueError(f"{path}: inconsistent node feature dimension")
+        if edge_attr.size(1) != edge_sum.numel():
+            raise ValueError(f"{path}: inconsistent hyperedge feature dimension")
+
+        node_sum += x.sum(dim=0)
+        node_square_sum += x.square().sum(dim=0)
+        node_count += x.size(0)
+        if edge_attr.size(0):
+            edge_sum += edge_attr.sum(dim=0)
+            edge_square_sum += edge_attr.square().sum(dim=0)
+            edge_count += edge_attr.size(0)
+
+    assert node_sum is not None and node_square_sum is not None
+    assert edge_sum is not None and edge_square_sum is not None
+    if node_count == 0:
+        raise ValueError("fit files contain no nodes")
+
+    node_mean = node_sum / node_count
+    node_variance = (node_square_sum / node_count - node_mean.square()).clamp_min(0)
+    node_scale = node_variance.sqrt().clamp_min(1e-6)
+    if edge_count:
+        edge_mean = edge_sum / edge_count
+        edge_variance = (
+            edge_square_sum / edge_count - edge_mean.square()
+        ).clamp_min(0)
+        edge_scale = edge_variance.sqrt().clamp_min(1e-6)
+    else:
+        edge_mean = torch.zeros_like(edge_sum)
+        edge_scale = torch.ones_like(edge_sum)
+
+    return NormalizationStats(
+        node_mean=node_mean.to(torch.float32),
+        node_scale=node_scale.to(torch.float32),
+        hyperedge_mean=edge_mean.to(torch.float32),
+        hyperedge_scale=edge_scale.to(torch.float32),
+    )
+
+
+def fit_normalization_stats(files: list[Path]) -> NormalizationStats:
+    """Fit global normalization only on the model-fitting files."""
+
+    return _streaming_feature_stats(files)
+
+
+def normalize_graph(
+    graph: dict[str, Any],
+    stats: NormalizationStats,
+) -> dict[str, Any]:
+    """Normalize a whitelisted graph with fixed fit-split statistics."""
+
+    safe = _label_free_fields(graph)
+    x = torch.as_tensor(safe["x"]).detach().clone().to(torch.float32).clamp(-5.0, 5.0)
+    edge_attr = (
+        torch.as_tensor(safe["he_attr"])
+        .detach()
+        .clone()
+        .to(torch.float32)
+        .clamp(0.0, 1.0)
+    )
+    if x.ndim != 2 or x.size(1) != stats.node_mean.numel():
+        raise ValueError("node feature dimension does not match normalization stats")
+    if edge_attr.ndim != 2 or edge_attr.size(1) != stats.hyperedge_mean.numel():
+        raise ValueError(
+            "hyperedge feature dimension does not match normalization stats"
+        )
+
+    normalized = {
+        "x": (x - stats.node_mean) / stats.node_scale,
+        "he_incidence_index": (
+            torch.as_tensor(safe["he_incidence_index"])
+            .detach()
+            .clone()
+            .to(torch.long)
+        ),
+        "he_attr": (
+            edge_attr - stats.hyperedge_mean
+        ) / stats.hyperedge_scale,
+        "he_member_counts": (
+            torch.as_tensor(safe["he_member_counts"])
+            .detach()
+            .clone()
+            .to(torch.float32)
+        ),
+        "response_idx": int(torch.as_tensor(safe["response_idx"]).reshape(-1)[0]),
+    }
+    if safe["he_mark"] is not None:
+        normalized["he_mark"] = (
+            torch.as_tensor(safe["he_mark"])
+            .detach()
+            .clone()
+            .to(torch.float32)
+        )
     return normalized
+
+
+def load_graph(path: Path, stats: NormalizationStats) -> dict[str, Any]:
+    return normalize_graph(load_raw_graph(path), stats)
 
 
 def split_files(
     files: list[Path],
     *,
     val_ratio: float,
+    calibration_ratio: float,
     seed: int,
-) -> tuple[list[Path], list[Path]]:
-    """Random, deterministic split that never reads hallucination labels."""
+) -> tuple[list[Path], list[Path], list[Path]]:
+    """Create deterministic fit/validation/calibration splits without labels."""
+
     if not files:
         raise ValueError("at least one training file is required")
     if not 0.0 <= val_ratio < 1.0:
         raise ValueError("val_ratio must be in [0, 1)")
+    if not 0.0 <= calibration_ratio < 1.0:
+        raise ValueError("calibration_ratio must be in [0, 1)")
+    if val_ratio + calibration_ratio >= 1.0:
+        raise ValueError("val_ratio + calibration_ratio must be less than one")
 
     shuffled = sorted(files)
     random.Random(seed).shuffle(shuffled)
-    if len(shuffled) == 1 or val_ratio == 0.0:
-        return shuffled, []
-    val_count = max(1, round(len(shuffled) * val_ratio))
-    val_count = min(val_count, len(shuffled) - 1)
-    return shuffled[val_count:], shuffled[:val_count]
+    if len(shuffled) == 1:
+        return shuffled, [], []
+
+    val_count = max(1, round(len(shuffled) * val_ratio)) if val_ratio else 0
+    calibration_count = (
+        max(1, round(len(shuffled) * calibration_ratio))
+        if calibration_ratio
+        else 0
+    )
+    while val_count + calibration_count > len(shuffled) - 1:
+        if calibration_count > val_count and calibration_count > 0:
+            calibration_count -= 1
+        elif val_count > 0:
+            val_count -= 1
+        elif calibration_count > 0:
+            calibration_count -= 1
+
+    validation = shuffled[:val_count]
+    calibration = shuffled[val_count : val_count + calibration_count]
+    fit = shuffled[val_count + calibration_count :]
+    return fit, validation, calibration
+
+
+def build_original_hypercharm(
+    node_dim: int,
+    hyperedge_dim: int,
+    *,
+    hidden_dim: int,
+    num_layers: int,
+    dropout: float,
+    residual_mp: bool,
+) -> nn.Module:
+    """Instantiate the untouched model class from the supervised project."""
+
+    try:
+        from train_hypergraph import HyperCHARM
+    except ModuleNotFoundError as error:
+        if error.name == "torch_geometric":
+            raise RuntimeError(
+                "the original HyperCHARM requires torch-geometric; install "
+                "requirements-ragtruth.txt in the active PyTorch environment"
+            ) from error
+        raise
+
+    hyperparameters = {
+        "hidden_dim": hidden_dim,
+        "gnn_layers": num_layers,
+        "residual_mp": residual_mp,
+        "dropout": dropout,
+    }
+    return HyperCHARM(node_dim, hyperedge_dim, hyperparameters)
+
+
+def freeze_prediction_head(model: nn.Module) -> None:
+    """Freeze the supervised head; the original backbone remains trainable."""
+
+    prediction_head = getattr(model, "pred", None)
+    if prediction_head is None:
+        raise TypeError("the original HyperCHARM model must expose pred")
+    for parameter in prediction_head.parameters():
+        parameter.requires_grad_(False)
+
+
+@torch.no_grad()
+def estimate_reference_distribution(
+    adapter: HyperCHARMEmbeddingAdapter,
+    files: list[Path],
+    stats: NormalizationStats,
+    *,
+    max_tokens: int,
+    seed: int,
+    epsilon: float,
+) -> ReferenceDistribution:
+    """Estimate the fixed robust center/scale from fit response tokens."""
+
+    if max_tokens <= 0:
+        raise ValueError("max_tokens must be positive")
+    ordered = list(files)
+    random.Random(seed).shuffle(ordered)
+    collected: list[torch.Tensor] = []
+    remaining = max_tokens
+    was_training = adapter.training
+    adapter.eval()
+
+    for path in ordered:
+        if remaining <= 0:
+            break
+        graph = load_graph(path, stats)
+        data = prepare_graph(adapter, graph)
+        embeddings = adapter(data)[data.response_idx :].detach().cpu()
+        if embeddings.size(0) > remaining:
+            generator = torch.Generator().manual_seed(seed + len(collected))
+            indices = torch.randperm(
+                embeddings.size(0),
+                generator=generator,
+            )[:remaining]
+            embeddings = embeddings[indices]
+        collected.append(embeddings)
+        remaining -= embeddings.size(0)
+
+    if was_training:
+        adapter.train()
+    if not collected:
+        raise ValueError("fit files contain no response-token embeddings")
+    return robust_reference_distribution(
+        torch.cat(collected, dim=0),
+        epsilon=epsilon,
+    )
 
 
 def build_prediction(
-    model: UnsupervisedHypergraphDetector,
+    adapter: HyperCHARMEmbeddingAdapter,
     graph: dict[str, Any],
+    reference: ReferenceDistribution,
     *,
     sample_name: str,
     node_threshold: float,
@@ -75,9 +345,11 @@ def build_prediction(
     min_segment_length: int,
 ) -> dict[str, Any]:
     """Build token, hyperedge, segment, and response anomaly output."""
+
     scores = score_hypergraph(
-        model,
+        adapter,
         graph,
+        reference,
         response_mode=response_mode,
         top_k=top_k,
     )
@@ -95,7 +367,6 @@ def build_prediction(
         node_threshold,
         min_length=min_segment_length,
     )
-    has_anomalous_node = bool(anomalous_nodes)
     return {
         "sample": sample_name,
         "response_idx": response_idx,
@@ -105,42 +376,46 @@ def build_prediction(
         "hyperedge_scores": edge_values,
         "anomalous_node_indices": anomalous_nodes,
         "segments": segments,
-        "has_anomalous_node": has_anomalous_node,
+        "has_anomalous_node": bool(anomalous_nodes),
         "response_score": scores.response,
-        "is_anomalous_response": (
-            has_anomalous_node or scores.response > response_threshold
-        ),
+        # Token decisions are explanatory only.  Keeping this response decision
+        # separate avoids a response-length-dependent any-token false-positive.
+        "is_anomalous_response": scores.response > response_threshold,
     }
 
 
-def load_graph(path: Path) -> dict[str, Any]:
-    graph = torch.load(path, map_location="cpu", weights_only=True)
-    if not isinstance(graph, dict):
-        raise TypeError(f"{path} does not contain a hypergraph dictionary")
-    return normalize_graph(graph)
-
-
 def _validation_loss(
-    model: UnsupervisedHypergraphDetector,
+    adapter: HyperCHARMEmbeddingAdapter,
     files: list[Path],
+    stats: NormalizationStats,
+    reference: ReferenceDistribution,
     *,
-    node_mask_ratio: float,
-    hyperedge_mask_ratio: float,
+    contamination: float,
+    corruption_ratio: float,
+    feature_noise_scale: float,
+    incidence_swap_ratio: float,
+    ranking_margin: float,
+    variance_floor: float,
     weights: LossWeights,
     seed: int,
 ) -> float:
     if not files:
         return math.nan
-    model.eval()
+    adapter.eval()
     values: list[float] = []
     with torch.no_grad():
         for index, path in enumerate(files):
-            graph = load_graph(path)
+            graph = load_graph(path, stats)
             losses = compute_unsupervised_objective(
-                model,
+                adapter,
                 graph,
-                node_mask_ratio=node_mask_ratio,
-                hyperedge_mask_ratio=hyperedge_mask_ratio,
+                reference,
+                contamination=contamination,
+                corruption_ratio=corruption_ratio,
+                feature_noise_scale=feature_noise_scale,
+                incidence_swap_ratio=incidence_swap_ratio,
+                ranking_margin=ranking_margin,
+                variance_floor=variance_floor,
                 weights=weights,
                 generator=torch.Generator().manual_seed(seed + index),
             )
@@ -149,20 +424,27 @@ def _validation_loss(
 
 
 def fit_model(
-    model: UnsupervisedHypergraphDetector,
+    adapter: HyperCHARMEmbeddingAdapter,
     train_files: list[Path],
     val_files: list[Path],
+    stats: NormalizationStats,
+    reference: ReferenceDistribution,
     optimizer: torch.optim.Optimizer,
     *,
     epochs: int,
     patience: int,
-    node_mask_ratio: float,
-    hyperedge_mask_ratio: float,
+    contamination: float,
+    corruption_ratio: float,
+    feature_noise_scale: float,
+    incidence_swap_ratio: float,
+    ranking_margin: float,
+    variance_floor: float,
     seed: int,
     weights: LossWeights | None = None,
     max_grad_norm: float = 1.0,
 ) -> list[dict[str, float | int]]:
-    """Fit on unlabeled graph files and select by self-supervised validation loss."""
+    """Fit using labels neither for loss nor checkpoint selection."""
+
     weights = weights or LossWeights()
     if not train_files:
         raise ValueError("train_files must not be empty")
@@ -171,95 +453,136 @@ def fit_model(
 
     history: list[dict[str, float | int]] = []
     best_value = math.inf
-    best_state = copy.deepcopy(model.state_dict())
+    best_state = copy.deepcopy(adapter.model.state_dict())
     stale_epochs = 0
     order_rng = random.Random(seed)
-    mask_generator = torch.Generator().manual_seed(seed)
 
     for epoch in range(1, epochs + 1):
-        model.train()
+        adapter.train()
         epoch_files = list(train_files)
         order_rng.shuffle(epoch_files)
-        train_values: list[float] = []
-        for path in epoch_files:
-            graph = load_graph(path)
+        component_values: dict[str, list[float]] = {
+            "total": [],
+            "core": [],
+            "ranking": [],
+            "consistency": [],
+            "variance": [],
+        }
+        for index, path in enumerate(epoch_files):
+            graph = load_graph(path, stats)
             losses = compute_unsupervised_objective(
-                model,
+                adapter,
                 graph,
-                node_mask_ratio=node_mask_ratio,
-                hyperedge_mask_ratio=hyperedge_mask_ratio,
+                reference,
+                contamination=contamination,
+                corruption_ratio=corruption_ratio,
+                feature_noise_scale=feature_noise_scale,
+                incidence_swap_ratio=incidence_swap_ratio,
+                ranking_margin=ranking_margin,
+                variance_floor=variance_floor,
                 weights=weights,
-                generator=mask_generator,
+                generator=torch.Generator().manual_seed(
+                    seed + epoch * 100_000 + index
+                ),
             )
             optimizer.zero_grad()
             losses.total.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            torch.nn.utils.clip_grad_norm_(
+                (parameter for parameter in adapter.parameters() if parameter.requires_grad),
+                max_grad_norm,
+            )
             optimizer.step()
-            train_values.append(float(losses.total.item()))
+            component_values["total"].append(float(losses.total.item()))
+            component_values["core"].append(float(losses.core.item()))
+            component_values["ranking"].append(float(losses.ranking.item()))
+            component_values["consistency"].append(
+                float(losses.consistency.item())
+            )
+            component_values["variance"].append(float(losses.variance.item()))
 
-        train_loss = sum(train_values) / len(train_values)
+        train_loss = sum(component_values["total"]) / len(component_values["total"])
         val_loss = _validation_loss(
-            model,
+            adapter,
             val_files,
-            node_mask_ratio=node_mask_ratio,
-            hyperedge_mask_ratio=hyperedge_mask_ratio,
+            stats,
+            reference,
+            contamination=contamination,
+            corruption_ratio=corruption_ratio,
+            feature_noise_scale=feature_noise_scale,
+            incidence_swap_ratio=incidence_swap_ratio,
+            ranking_margin=ranking_margin,
+            variance_floor=variance_floor,
             weights=weights,
-            seed=seed + 100_000,
+            seed=seed + 10_000_000,
         )
         selection_loss = train_loss if math.isnan(val_loss) else val_loss
-        history.append(
-            {
-                "epoch": epoch,
-                "train_loss": train_loss,
-                "val_loss": selection_loss,
-            }
-        )
+        row: dict[str, float | int] = {
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "val_loss": selection_loss,
+        }
+        for name in ("core", "ranking", "consistency", "variance"):
+            row[f"train_{name}"] = (
+                sum(component_values[name]) / len(component_values[name])
+            )
+        history.append(row)
 
         if selection_loss < best_value:
             best_value = selection_loss
-            best_state = copy.deepcopy(model.state_dict())
+            best_state = copy.deepcopy(adapter.model.state_dict())
             stale_epochs = 0
         else:
             stale_epochs += 1
             if stale_epochs >= patience:
                 break
 
-    model.load_state_dict(best_state)
+    adapter.model.load_state_dict(best_state)
     return history
 
 
+@torch.no_grad()
 def estimate_unlabeled_thresholds(
-    model: UnsupervisedHypergraphDetector,
+    adapter: HyperCHARMEmbeddingAdapter,
     files: list[Path],
+    stats: NormalizationStats,
+    reference: ReferenceDistribution,
     *,
     response_mode: str,
     top_k: int,
-    mad_scale: float,
+    node_quantile: float,
+    response_quantile: float,
 ) -> tuple[float, float]:
+    """Calibrate fixed thresholds on an independent unlabeled split."""
+
+    if not files:
+        raise ValueError("threshold calibration requires at least one file")
     response_nodes: list[float] = []
     responses: list[float] = []
     for path in files:
-        graph = load_graph(path)
+        graph = load_graph(path, stats)
         scores = score_hypergraph(
-            model,
+            adapter,
             graph,
+            reference,
             response_mode=response_mode,
             top_k=top_k,
         )
         response_idx = int(graph["response_idx"])
-        response_nodes.extend(scores.node[response_idx:].detach().cpu().tolist())
+        response_nodes.extend(
+            scores.node[response_idx:].detach().cpu().tolist()
+        )
         responses.append(scores.response)
     return (
-        robust_threshold(response_nodes, mad_scale=mad_scale),
-        robust_threshold(responses, mad_scale=mad_scale),
+        quantile_threshold(response_nodes, quantile=node_quantile),
+        quantile_threshold(responses, quantile=response_quantile),
     )
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Label-free reconstruction and contrastive anomaly detection on "
-            "the existing attention hypergraphs."
+            "Robust one-class anomaly detection using the unchanged original "
+            "HyperCHARM message-passing model."
         )
     )
     parser.add_argument("--train-dir", type=Path, required=True)
@@ -272,25 +595,49 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--val-ratio", type=float, default=0.1)
+    parser.add_argument("--calibration-ratio", type=float, default=0.1)
+    parser.add_argument(
+        "--allow-calibration-fallback",
+        action="store_true",
+        help=(
+            "Allow tiny smoke-test datasets to calibrate on validation or fit "
+            "files when the independent calibration split is empty."
+        ),
+    )
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--patience", type=int, default=5)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--hidden-dim", type=int, default=128)
     parser.add_argument("--num-layers", type=int, default=2)
-    parser.add_argument("--node-mask-ratio", type=float, default=0.15)
-    parser.add_argument("--hyperedge-mask-ratio", type=float, default=0.15)
-    parser.add_argument("--node-loss-weight", type=float, default=1.0)
-    parser.add_argument("--hyperedge-loss-weight", type=float, default=0.5)
-    parser.add_argument("--incidence-loss-weight", type=float, default=1.0)
-    parser.add_argument("--contrastive-loss-weight", type=float, default=0.2)
+    parser.add_argument("--dropout", type=float, default=0.25)
+    parser.add_argument(
+        "--no-residual-mp",
+        action="store_false",
+        dest="residual_mp",
+        help="Disable the original HyperCHARM residual message-passing path.",
+    )
+    parser.set_defaults(residual_mp=True)
+    parser.add_argument("--contamination", type=float, default=0.10)
+    parser.add_argument("--corruption-ratio", type=float, default=0.15)
+    parser.add_argument("--feature-noise-scale", type=float, default=0.10)
+    parser.add_argument("--incidence-swap-ratio", type=float, default=0.25)
+    parser.add_argument("--ranking-margin", type=float, default=1.0)
+    parser.add_argument("--variance-floor", type=float, default=0.25)
+    parser.add_argument("--core-loss-weight", type=float, default=1.0)
+    parser.add_argument("--ranking-loss-weight", type=float, default=1.0)
+    parser.add_argument("--consistency-loss-weight", type=float, default=0.1)
+    parser.add_argument("--variance-loss-weight", type=float, default=0.1)
+    parser.add_argument("--reference-max-tokens", type=int, default=50_000)
+    parser.add_argument("--reference-epsilon", type=float, default=1e-3)
     parser.add_argument(
         "--response-mode",
         choices=("max", "mean", "topk_mean"),
-        default="max",
+        default="topk_mean",
     )
     parser.add_argument("--top-k", type=int, default=3)
-    parser.add_argument("--mad-scale", type=float, default=3.5)
+    parser.add_argument("--node-quantile", type=float, default=0.99)
+    parser.add_argument("--response-quantile", type=float, default=0.95)
     parser.add_argument("--min-segment-length", type=int, default=1)
     return parser.parse_args()
 
@@ -311,79 +658,139 @@ def main() -> None:
         torch.cuda.manual_seed_all(args.seed)
 
     all_train_files = sorted(args.train_dir.glob("*.pt"))
-    train_files, val_files = split_files(
+    fit_files, val_files, calibration_files = split_files(
         all_train_files,
         val_ratio=args.val_ratio,
+        calibration_ratio=args.calibration_ratio,
         seed=args.seed,
     )
-    sample = load_graph(train_files[0])
+    if not val_files:
+        print(
+            "[Warning] validation split is empty; checkpoint selection uses "
+            "fit loss"
+        )
+    if not calibration_files and not args.allow_calibration_fallback:
+        raise RuntimeError(
+            "the independent calibration split is empty; add more training "
+            "files, lower the split ratios, or explicitly pass "
+            "--allow-calibration-fallback for a smoke test"
+        )
+    normalization = fit_normalization_stats(fit_files)
+    sample = load_graph(fit_files[0], normalization)
     node_dim = int(sample["x"].size(1))
-    hyperedge_attr_dim = int(sample["he_attr"].size(1))
-    hyperedge_mark = sample.get("he_mark")
-    hyperedge_mark_dim = (
-        int(hyperedge_mark.size(1))
-        if torch.is_tensor(hyperedge_mark) and hyperedge_mark.ndim == 2
-        else 0
-    )
+    hyperedge_dim = int(sample["he_attr"].size(1))
 
     device = _select_device(args.device)
-    model = UnsupervisedHypergraphDetector(
-        node_dim=node_dim,
-        hyperedge_attr_dim=hyperedge_attr_dim,
-        hyperedge_mark_dim=hyperedge_mark_dim,
+    model = build_original_hypercharm(
+        node_dim,
+        hyperedge_dim,
         hidden_dim=args.hidden_dim,
         num_layers=args.num_layers,
+        dropout=args.dropout,
+        residual_mp=args.residual_mp,
     ).to(device)
+    freeze_prediction_head(model)
+    adapter = HyperCHARMEmbeddingAdapter(model)
+    reference = estimate_reference_distribution(
+        adapter,
+        fit_files,
+        normalization,
+        max_tokens=args.reference_max_tokens,
+        seed=args.seed,
+        epsilon=args.reference_epsilon,
+    )
+
+    trainable_parameters = [
+        parameter for parameter in model.parameters() if parameter.requires_grad
+    ]
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        trainable_parameters,
         lr=args.learning_rate,
         weight_decay=args.weight_decay,
     )
     loss_weights = LossWeights(
-        node_reconstruction=args.node_loss_weight,
-        hyperedge_reconstruction=args.hyperedge_loss_weight,
-        incidence_reconstruction=args.incidence_loss_weight,
-        contrastive=args.contrastive_loss_weight,
+        core=args.core_loss_weight,
+        ranking=args.ranking_loss_weight,
+        consistency=args.consistency_loss_weight,
+        variance=args.variance_loss_weight,
     )
     history = fit_model(
-        model,
-        train_files,
+        adapter,
+        fit_files,
         val_files,
+        normalization,
+        reference,
         optimizer,
         epochs=args.epochs,
         patience=args.patience,
-        node_mask_ratio=args.node_mask_ratio,
-        hyperedge_mask_ratio=args.hyperedge_mask_ratio,
+        contamination=args.contamination,
+        corruption_ratio=args.corruption_ratio,
+        feature_noise_scale=args.feature_noise_scale,
+        incidence_swap_ratio=args.incidence_swap_ratio,
+        ranking_margin=args.ranking_margin,
+        variance_floor=args.variance_floor,
         seed=args.seed,
         weights=loss_weights,
     )
     for row in history:
         print(
             f"[Epoch {row['epoch']}] train={row['train_loss']:.6f} "
-            f"val={row['val_loss']:.6f}"
+            f"val={row['val_loss']:.6f} core={row['train_core']:.6f} "
+            f"rank={row['train_ranking']:.6f}"
         )
 
+    threshold_files = calibration_files
+    threshold_split = "calibration"
+    if not threshold_files:
+        threshold_files = val_files or fit_files
+        threshold_split = "validation" if val_files else "fit_fallback"
+        print(
+            "[Warning] calibration split is empty; thresholds use "
+            f"{threshold_split} files"
+        )
     node_threshold, response_threshold = estimate_unlabeled_thresholds(
-        model,
-        train_files,
+        adapter,
+        threshold_files,
+        normalization,
+        reference,
         response_mode=args.response_mode,
         top_k=args.top_k,
-        mad_scale=args.mad_scale,
+        node_quantile=args.node_quantile,
+        response_quantile=args.response_quantile,
     )
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config = vars(args).copy()
     config["train_dir"] = str(args.train_dir)
     config["test_dir"] = str(args.test_dir) if args.test_dir else None
     config["output_dir"] = str(args.output_dir)
+    config["model_class"] = "train_hypergraph.HyperCHARM"
+    config["objective"] = "robust_deep_svdd_with_hypergraph_corruption_ranking"
+    config["fit_files"] = len(fit_files)
+    config["validation_files"] = len(val_files)
+    config["calibration_files"] = len(calibration_files)
+    config["checkpoint_selection_split"] = (
+        "validation" if val_files else "fit_fallback"
+    )
+    config["threshold_split"] = threshold_split
     config["node_threshold"] = node_threshold
     config["response_threshold"] = response_threshold
     config["node_dim"] = node_dim
-    config["hyperedge_attr_dim"] = hyperedge_attr_dim
-    config["hyperedge_mark_dim"] = hyperedge_mark_dim
+    config["hyperedge_attr_dim"] = hyperedge_dim
+    config["embedding_dim"] = int(reference.center.numel())
+    config["normalization"] = normalization.as_dict()
 
     torch.save(
         {
             "model_state": model.state_dict(),
+            "reference_center": reference.center.detach().cpu(),
+            "reference_scale": reference.scale.detach().cpu(),
+            "normalization": {
+                "node_mean": normalization.node_mean,
+                "node_scale": normalization.node_scale,
+                "hyperedge_mean": normalization.hyperedge_mean,
+                "hyperedge_scale": normalization.hyperedge_scale,
+            },
             "config": config,
             "history": history,
         },
@@ -399,10 +806,11 @@ def main() -> None:
         prediction_path = args.output_dir / "predictions.jsonl"
         with prediction_path.open("w", encoding="utf-8") as handle:
             for path in test_files:
-                graph = load_graph(path)
+                graph = load_graph(path, normalization)
                 prediction = build_prediction(
-                    model,
+                    adapter,
                     graph,
+                    reference,
                     sample_name=path.name,
                     node_threshold=node_threshold,
                     response_threshold=response_threshold,
@@ -413,6 +821,7 @@ def main() -> None:
                 handle.write(json.dumps(prediction, ensure_ascii=False) + "\n")
         print(f"Saved {len(test_files)} predictions to {prediction_path}")
 
+    adapter.close()
     print(
         f"node_threshold={node_threshold:.6f} "
         f"response_threshold={response_threshold:.6f}"

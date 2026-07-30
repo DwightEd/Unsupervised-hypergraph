@@ -1,13 +1,53 @@
 import copy
 
 import torch
+from torch import nn
 
 from unsupervised_hypergraph import (
-    HypergraphOutput,
-    UnsupervisedHypergraphDetector,
+    HyperCHARMEmbeddingAdapter,
+    corrupt_hypergraph,
     compute_unsupervised_objective,
+    one_class_distance,
+    prepare_graph,
+    robust_reference_distribution,
     score_hypergraph,
 )
+
+
+class _ToyHypergraphLayer(nn.Module):
+    def __init__(self, hidden_dim: int):
+        super().__init__()
+        self.update = nn.Linear(hidden_dim, hidden_dim)
+        self.norm = nn.LayerNorm(hidden_dim)
+
+    def forward(self, hidden, graph):
+        if graph.he_index.numel() == 0:
+            return self.norm(hidden)
+        nodes, edges = graph.he_index
+        edge_hidden = hidden.new_zeros((graph.he_attr.size(0), hidden.size(1)))
+        edge_hidden.index_add_(0, edges, hidden[nodes])
+        edge_hidden /= graph.he_count.clamp_min(1).unsqueeze(-1)
+        incoming = torch.zeros_like(hidden)
+        incoming.index_add_(0, nodes, edge_hidden[edges])
+        degree = torch.bincount(nodes, minlength=hidden.size(0)).clamp_min(1)
+        incoming /= degree.to(hidden.dtype).unsqueeze(-1)
+        return self.norm(hidden + torch.relu(self.update(incoming)))
+
+
+class _ToyHyperCHARM(nn.Module):
+    """Same public forward contract and ``layers`` attribute as HyperCHARM."""
+
+    def __init__(self, node_dim=4, hidden_dim=8):
+        super().__init__()
+        self.in_proj = nn.Linear(node_dim, hidden_dim)
+        self.layers = nn.ModuleList([_ToyHypergraphLayer(hidden_dim)])
+        self.pred = nn.Sequential(nn.Linear(hidden_dim, 1))
+
+    def forward(self, graph):
+        hidden = torch.relu(self.in_proj(graph.x))
+        for layer in self.layers:
+            hidden = layer(hidden, graph)
+        return self.pred(hidden).view(-1)
 
 
 def _toy_hypergraph():
@@ -18,11 +58,13 @@ def _toy_hypergraph():
                 [0.8, 0.1, 0.3, 0.2],
                 [0.1, 0.9, 0.2, 0.4],
                 [0.0, 1.0, 0.1, 0.5],
+                [0.2, 0.8, 0.4, 0.3],
+                [0.3, 0.7, 0.5, 0.2],
             ]
         ),
         "he_incidence_index": torch.tensor(
             [
-                [0, 1, 2, 1, 2, 3],
+                [0, 2, 4, 1, 3, 5],
                 [0, 0, 0, 1, 1, 1],
             ],
             dtype=torch.long,
@@ -44,164 +86,211 @@ def _toy_hypergraph():
     }
 
 
-def test_detector_reconstructs_existing_hypergraph_shapes():
-    graph = _toy_hypergraph()
-    model = UnsupervisedHypergraphDetector(
-        node_dim=4,
-        hyperedge_attr_dim=3,
-        hyperedge_mark_dim=2,
-        hidden_dim=8,
-        num_layers=2,
+def _adapter_and_reference():
+    torch.manual_seed(4)
+    model = _ToyHyperCHARM()
+    adapter = HyperCHARMEmbeddingAdapter(model)
+    data = prepare_graph(adapter, _toy_hypergraph())
+    with torch.no_grad():
+        embeddings = adapter(data)[data.response_idx :]
+    reference = robust_reference_distribution(embeddings, epsilon=1e-2)
+    return model, adapter, reference
+
+
+def test_adapter_observes_embeddings_without_changing_original_forward():
+    model, adapter, _ = _adapter_and_reference()
+    data = prepare_graph(adapter, _toy_hypergraph())
+    model.eval()
+
+    logits_before = model(data)
+    embeddings = adapter(data)
+    logits_after = model(data)
+
+    assert embeddings.shape == (6, 8)
+    assert torch.equal(logits_before, logits_after)
+    adapter.close()
+
+
+def test_robust_reference_and_distance_are_finite():
+    embeddings = torch.tensor(
+        [[0.0, 1.0], [0.1, 1.0], [0.2, 1.0], [100.0, 1.0]]
+    )
+    reference = robust_reference_distribution(embeddings, epsilon=1e-2)
+    distances = one_class_distance(embeddings, reference)
+
+    assert reference.center[0] < 1.0
+    assert torch.all(reference.scale >= 1e-2)
+    assert torch.isfinite(distances).all()
+    assert distances[-1] > distances[0]
+
+
+def test_corruption_preserves_incidence_degrees_and_valid_indices():
+    model, adapter, _ = _adapter_and_reference()
+    graph = prepare_graph(adapter, _toy_hypergraph())
+    corrupted, mask, influence_mask = corrupt_hypergraph(
+        graph,
+        corruption_ratio=1.0,
+        incidence_swap_ratio=1.0,
+        generator=torch.Generator().manual_seed(8),
     )
 
-    output = model(
-        graph["x"],
-        graph["he_incidence_index"],
-        graph["he_attr"],
-        graph["he_member_counts"],
-        graph["he_mark"],
+    original_node_degree = torch.bincount(
+        graph.he_index[0],
+        minlength=graph.x.size(0),
+    )
+    corrupted_node_degree = torch.bincount(
+        corrupted.he_index[0],
+        minlength=graph.x.size(0),
+    )
+    original_edge_degree = torch.bincount(
+        graph.he_index[1],
+        minlength=graph.he_attr.size(0),
+    )
+    corrupted_edge_degree = torch.bincount(
+        corrupted.he_index[1],
+        minlength=graph.he_attr.size(0),
     )
 
-    assert output.node_embedding.shape == (4, 8)
-    assert output.hyperedge_embedding.shape == (2, 8)
-    assert output.node_reconstruction.shape == (4, 4)
-    assert output.hyperedge_reconstruction.shape == (2, 3)
-    assert output.node_context.shape == (4, 8)
-    assert output.node_has_context.tolist() == [True, True, True, True]
-    assert torch.isfinite(output.node_reconstruction).all()
+    assert torch.equal(original_node_degree, corrupted_node_degree)
+    assert torch.equal(original_edge_degree, corrupted_edge_degree)
+    assert mask[: graph.response_idx].sum() == 0
+    assert mask[graph.response_idx :].all()
+    assert influence_mask[: graph.response_idx].sum() == 0
+    assert influence_mask[graph.response_idx :].all()
+    assert corrupted.he_index[0].max() < graph.x.size(0)
+    assert corrupted.he_index[1].max() < graph.he_attr.size(0)
+    corrupted_pairs = set(map(tuple, corrupted.he_index.t().tolist()))
+    for edge_id in range(graph.he_attr.size(0)):
+        members = graph.he_index[0][graph.he_index[1] == edge_id]
+        original_center = int(members.max())
+        assert (original_center, edge_id) in corrupted_pairs
+    adapter.close()
 
 
-def test_detector_handles_a_graph_without_hyperedges():
-    model = UnsupervisedHypergraphDetector(
-        node_dim=4,
-        hyperedge_attr_dim=3,
-        hidden_dim=8,
-        num_layers=1,
+def test_consistency_excludes_every_response_member_of_an_affected_edge():
+    _, adapter, _ = _adapter_and_reference()
+    graph = prepare_graph(adapter, _toy_hypergraph())
+    _, corruption_mask, influence_mask = corrupt_hypergraph(
+        graph,
+        corruption_ratio=0.25,
+        incidence_swap_ratio=0.0,
+        generator=torch.Generator().manual_seed(2),
     )
-    x = torch.randn(3, 4)
 
-    output = model(
-        x,
-        torch.zeros((2, 0), dtype=torch.long),
-        torch.zeros((0, 3)),
-        torch.zeros((0,)),
-    )
-
-    assert output.node_embedding.shape == (3, 8)
-    assert output.hyperedge_embedding.shape == (0, 8)
-    assert output.node_has_context.tolist() == [False, False, False]
-    assert torch.isfinite(output.node_reconstruction).all()
+    changed_nodes = torch.nonzero(corruption_mask, as_tuple=False).flatten()
+    assert changed_nodes.numel() == 1
+    for node in changed_nodes.tolist():
+        incident_edges = graph.he_index[1][graph.he_index[0] == node]
+        member_positions = torch.isin(graph.he_index[1], incident_edges)
+        affected_members = graph.he_index[0][member_positions]
+        affected_response_members = affected_members[
+            affected_members >= graph.response_idx
+        ]
+        assert influence_mask[affected_response_members].all()
+    adapter.close()
 
 
 def test_unsupervised_objective_backpropagates_without_labels():
+    model, adapter, reference = _adapter_and_reference()
     graph = _toy_hypergraph()
-    graph["y_token"] = torch.tensor([0.0, 0.0, 1.0, 1.0])
-    model = UnsupervisedHypergraphDetector(
-        node_dim=4,
-        hyperedge_attr_dim=3,
-        hyperedge_mark_dim=2,
-        hidden_dim=8,
-        num_layers=1,
-    )
+    graph["y_token"] = torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 1.0])
 
     losses = compute_unsupervised_objective(
-        model,
+        adapter,
         graph,
-        node_mask_ratio=0.5,
-        hyperedge_mask_ratio=0.5,
+        reference,
+        corruption_ratio=0.5,
         generator=torch.Generator().manual_seed(7),
     )
     losses.total.backward()
 
     assert torch.isfinite(losses.total)
-    assert losses.node_reconstruction.item() >= 0.0
-    assert losses.hyperedge_reconstruction.item() >= 0.0
-    assert losses.incidence_reconstruction.item() >= 0.0
-    assert losses.contrastive.item() >= 0.0
-    assert any(parameter.grad is not None for parameter in model.parameters())
+    assert losses.core.item() >= 0.0
+    assert losses.ranking.item() >= 0.0
+    assert losses.consistency.item() >= 0.0
+    assert losses.variance.item() >= 0.0
+    assert any(
+        parameter.grad is not None
+        for parameter in model.parameters()
+        if parameter.requires_grad
+    )
+    adapter.close()
 
 
-def test_changing_hallucination_labels_does_not_change_unsupervised_loss():
-    graph_a = _toy_hypergraph()
-    graph_b = copy.deepcopy(graph_a)
-    graph_a["y_token"] = torch.zeros(4)
-    graph_b["y_token"] = torch.ones(4)
-    model = UnsupervisedHypergraphDetector(
-        node_dim=4,
-        hyperedge_attr_dim=3,
-        hyperedge_mark_dim=2,
-        hidden_dim=8,
-        num_layers=1,
+def test_noop_single_token_corruption_does_not_push_a_clean_node_outward():
+    torch.manual_seed(9)
+    model = _ToyHyperCHARM()
+    adapter = HyperCHARMEmbeddingAdapter(model)
+    graph = {
+        "x": torch.ones(1, 4),
+        "he_incidence_index": torch.zeros((2, 0), dtype=torch.long),
+        "he_attr": torch.zeros((0, 3)),
+        "he_mark": torch.zeros((0, 2)),
+        "he_member_counts": torch.zeros(0),
+        "response_idx": 0,
+    }
+    data = prepare_graph(adapter, graph)
+    with torch.no_grad():
+        embeddings = adapter(data)
+    reference = robust_reference_distribution(embeddings, epsilon=1e-2)
+
+    losses = compute_unsupervised_objective(
+        adapter,
+        graph,
+        reference,
+        feature_noise_scale=0.0,
+        incidence_swap_ratio=0.0,
+        generator=torch.Generator().manual_seed(3),
     )
 
+    assert losses.ranking.item() == 0.0
+    assert losses.corrupted_distance.numel() == 0
+    adapter.close()
+
+
+def test_changing_labels_does_not_change_loss_or_scores():
+    _, adapter, reference = _adapter_and_reference()
+    graph_a = _toy_hypergraph()
+    graph_b = copy.deepcopy(graph_a)
+    graph_a["y_token"] = torch.zeros(6)
+    graph_a["response_label"] = 0
+    graph_b["y_token"] = torch.ones(6)
+    graph_b["response_label"] = 1
+
     loss_a = compute_unsupervised_objective(
-        model,
+        adapter,
         graph_a,
+        reference,
         generator=torch.Generator().manual_seed(11),
     )
     loss_b = compute_unsupervised_objective(
-        model,
+        adapter,
         graph_b,
+        reference,
         generator=torch.Generator().manual_seed(11),
     )
+    score_a = score_hypergraph(adapter, graph_a, reference)
+    score_b = score_hypergraph(adapter, graph_b, reference)
 
-    assert torch.allclose(loss_a.total, loss_b.total)
+    assert torch.equal(loss_a.total, loss_b.total)
+    assert torch.equal(score_a.node, score_b.node)
+    assert score_a.response == score_b.response
+    adapter.close()
 
 
 def test_scoring_returns_node_hyperedge_and_response_anomalies():
+    _, adapter, reference = _adapter_and_reference()
     graph = _toy_hypergraph()
-    model = UnsupervisedHypergraphDetector(
-        node_dim=4,
-        hyperedge_attr_dim=3,
-        hyperedge_mark_dim=2,
-        hidden_dim=8,
-        num_layers=1,
+    scores = score_hypergraph(
+        adapter,
+        graph,
+        reference,
+        response_mode="max",
     )
 
-    scores = score_hypergraph(model, graph, response_mode="max")
-
-    assert scores.node.shape == (4,)
+    assert scores.node.shape == (6,)
     assert scores.hyperedge.shape == (2,)
     assert torch.isfinite(scores.node).all()
     assert torch.isfinite(scores.hyperedge).all()
     assert scores.response == scores.node[2:].max().item()
-
-
-def test_reconstruction_scoring_masks_the_target_instead_of_copying_it():
-    class CopyInputDetector(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.anchor = torch.nn.Parameter(torch.zeros(()))
-
-        def forward(self, x, incidence, edge_attr, counts, edge_mark=None):
-            del incidence, counts, edge_mark
-            hidden = x.new_zeros((x.size(0), 2)) + self.anchor
-            return HypergraphOutput(
-                node_embedding=hidden,
-                hyperedge_embedding=x.new_zeros((edge_attr.size(0), 2)),
-                node_reconstruction=x,
-                hyperedge_reconstruction=edge_attr,
-                node_context=hidden,
-                node_has_context=torch.zeros(
-                    x.size(0),
-                    dtype=torch.bool,
-                    device=x.device,
-                ),
-            )
-
-    graph = {
-        "x": torch.ones(3, 2),
-        "he_incidence_index": torch.zeros((2, 0), dtype=torch.long),
-        "he_attr": torch.zeros((0, 1)),
-        "he_member_counts": torch.zeros((0,)),
-        "response_idx": 0,
-    }
-
-    scores = score_hypergraph(
-        CopyInputDetector(),
-        graph,
-        response_mode="max",
-        reconstruction_folds=2,
-    )
-
-    assert torch.all(scores.node_reconstruction > 0)
+    adapter.close()
