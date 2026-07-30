@@ -62,7 +62,7 @@ PY
 ```bash
 export DATA_ROOT=/share/home/tm902089733300000/a903202310/lys/data/RAGTruth/dataset
 export MODEL_PATH=/share/home/tm902089733300000/a903202310/lys/models/Meta-Llama-3.1-8B-Instruct
-export HG_ROOT=/share/home/tm902089733300000/a903202310/lys/data/RAGTruth/hypergraphs_llama31_observer_llama2_7b
+export HG_ROOT=/share/home/tm902089733300000/a903202310/lys/data/RAGTruth/hypergraphs_llama31_observer_llama2_7b_layer14
 export RUN_ROOT=/share/home/tm902089733300000/a903202310/lys/outputs/unsupervised_hypergraph
 
 mkdir -p "$HG_ROOT/train" "$HG_ROOT/test" "$RUN_ROOT" logs
@@ -99,7 +99,7 @@ CUDA_VISIBLE_DEVICES=0 python -u get_response_attention.py \
   --split train \
   --generator-model llama-2-7b-chat \
   --task-type all \
-  --attention-layer 24 \
+  --attention-layer 14 \
   --max-length 1024 \
   --device cuda \
   --attn-implementation eager \
@@ -131,7 +131,7 @@ CUDA_VISIBLE_DEVICES=0 nohup python -u get_response_attention.py \
   --split train \
   --generator-model llama-2-7b-chat \
   --task-type all \
-  --attention-layer 24 \
+  --attention-layer 14 \
   --max-length 1024 \
   --tau 0.05 \
   --top-k 16 \
@@ -154,7 +154,7 @@ CUDA_VISIBLE_DEVICES=0 nohup python -u get_response_attention.py \
   --split test \
   --generator-model llama-2-7b-chat \
   --task-type all \
-  --attention-layer 24 \
+  --attention-layer 14 \
   --max-length 1024 \
   --tau 0.05 \
   --top-k 16 \
@@ -180,7 +180,7 @@ This command directly writes the compact hypergraphs. Do not run
 CUDA_VISIBLE_DEVICES=0 nohup python -u train_unsupervised_hypergraph.py \
   --train-dir "$HG_ROOT/train" \
   --test-dir "$HG_ROOT/test" \
-  --output-dir "$RUN_ROOT/llama2_all_tasks_layer24" \
+  --output-dir "$RUN_ROOT/llama2_all_tasks_layer14" \
   --device cuda \
   --epochs 30 \
   --patience 5 \
@@ -203,9 +203,9 @@ tail -f logs/train_unsupervised.log
 ## 6. Inspect results
 
 ```bash
-ls -lh "$RUN_ROOT/llama2_all_tasks_layer24"
-cat "$RUN_ROOT/llama2_all_tasks_layer24/config.json"
-head -n 1 "$RUN_ROOT/llama2_all_tasks_layer24/predictions.jsonl" \
+ls -lh "$RUN_ROOT/llama2_all_tasks_layer14"
+cat "$RUN_ROOT/llama2_all_tasks_layer14/config.json"
+head -n 1 "$RUN_ROOT/llama2_all_tasks_layer14/predictions.jsonl" \
   | python -m json.tool
 ```
 

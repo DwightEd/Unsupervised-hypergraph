@@ -27,3 +27,6 @@ def test_pipeline_is_resumable_and_stops_when_a_stage_fails():
     assert 'CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"' in script
     assert "--attn-implementation eager" in script
     assert "--attn-implementation sdpa" not in script
+    assert 'ATTENTION_LAYER="${ATTENTION_LAYER:-14}"' in script
+    assert "layer14" in script
+    assert "layer24" not in script

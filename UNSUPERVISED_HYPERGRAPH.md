@@ -102,7 +102,7 @@ python get_response_attention.py \
   --split train \
   --generator-model llama-2-7b-chat \
   --task-type all \
-  --attention-layer 24 \
+  --attention-layer 14 \
   --max-length 1024 \
   --device cuda \
   --attn-implementation eager

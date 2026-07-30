@@ -181,7 +181,7 @@ def extract_selected_layer_attention(
     attention_mask: torch.Tensor,
     attention_layer: int,
 ) -> torch.Tensor:
-    """Capture one decoder layer without retaining every layer's attention."""
+    """Capture one self-attention module without retaining every layer's weights."""
     backbone = getattr(model, "model", None)
     layers = getattr(backbone, "layers", None)
     if layers is None:
@@ -196,9 +196,14 @@ def extract_selected_layer_attention(
         )
 
     selected_layer = layers[resolved_layer]
-    original_forward = selected_layer.forward
-    had_instance_forward = "forward" in selected_layer.__dict__
-    previous_instance_forward = selected_layer.__dict__.get("forward")
+    selected_attention = getattr(selected_layer, "self_attn", None)
+    if selected_attention is None:
+        raise TypeError(
+            f"decoder layer {resolved_layer} does not expose a self_attn module"
+        )
+    original_forward = selected_attention.forward
+    had_instance_forward = "forward" in selected_attention.__dict__
+    previous_instance_forward = selected_attention.__dict__.get("forward")
     captured: dict[str, torch.Tensor] = {}
 
     def forward_with_attention(*args: Any, **kwargs: Any) -> Any:
@@ -212,7 +217,7 @@ def extract_selected_layer_attention(
         captured["attention"] = outputs[1]
         return outputs
 
-    selected_layer.forward = forward_with_attention
+    selected_attention.forward = forward_with_attention
     try:
         with torch.inference_mode():
             model(
@@ -223,9 +228,9 @@ def extract_selected_layer_attention(
             )
     finally:
         if had_instance_forward:
-            selected_layer.forward = previous_instance_forward
+            selected_attention.forward = previous_instance_forward
         else:
-            del selected_layer.forward
+            del selected_attention.forward
 
     if "attention" not in captured:
         raise AttentionCaptureError("selected layer attention was not captured")
@@ -367,7 +372,7 @@ def _parse_args() -> argparse.Namespace:
         choices=("all", "QA", "Summary", "Data2txt"),
         default="all",
     )
-    parser.add_argument("--attention-layer", type=int, default=24)
+    parser.add_argument("--attention-layer", type=int, default=14)
     parser.add_argument("--max-length", type=int, default=1024)
     parser.add_argument("--tau", type=float, default=0.05)
     parser.add_argument("--top-k", type=int, default=16)

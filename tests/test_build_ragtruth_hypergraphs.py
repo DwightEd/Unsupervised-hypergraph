@@ -142,8 +142,8 @@ def test_attention_is_compacted_into_response_centered_hyperedges():
     assert graph["y_token"].tolist() == [0.0, 0.0, 1.0, 0.0]
 
 
-def test_only_the_selected_decoder_layer_is_forced_to_return_attention():
-    class FakeLayer(torch.nn.Module):
+def test_attention_is_captured_when_new_decoder_api_discards_attention_output():
+    class FakeSelfAttention(torch.nn.Module):
         def __init__(self, value):
             super().__init__()
             self.value = value
@@ -152,11 +152,26 @@ def test_only_the_selected_decoder_layer_is_forced_to_return_attention():
         def forward(self, hidden_states, output_attentions=False, **kwargs):
             del kwargs
             self.attention_flags.append(output_attentions)
-            if output_attentions:
-                length = hidden_states.size(1)
-                attention = torch.full((1, 2, length, length), self.value)
-                return hidden_states, attention
-            return (hidden_states,)
+            length = hidden_states.size(1)
+            attention = (
+                torch.full((1, 2, length, length), self.value)
+                if output_attentions
+                else None
+            )
+            return hidden_states, attention
+
+    class FakeLayer(torch.nn.Module):
+        def __init__(self, value):
+            super().__init__()
+            self.self_attn = FakeSelfAttention(value)
+
+        def forward(self, hidden_states, output_attentions=False, **kwargs):
+            del kwargs
+            hidden_states, _ = self.self_attn(
+                hidden_states,
+                output_attentions=output_attentions,
+            )
+            return hidden_states
 
     class FakeBackbone(torch.nn.Module):
         def __init__(self):
@@ -183,7 +198,7 @@ def test_only_the_selected_decoder_layer_is_forced_to_return_attention():
                 hidden = layer(
                     hidden,
                     output_attentions=output_attentions,
-                )[0]
+                )
             return hidden
 
     model = FakeModel()
@@ -198,9 +213,9 @@ def test_only_the_selected_decoder_layer_is_forced_to_return_attention():
 
     assert attention.shape == (2, 3, 3)
     assert torch.all(attention == 2.0)
-    assert model.model.layers[0].attention_flags == [False]
-    assert model.model.layers[1].attention_flags == [True]
-    assert model.model.layers[2].attention_flags == [False]
+    assert model.model.layers[0].self_attn.attention_flags == [False]
+    assert model.model.layers[1].self_attn.attention_flags == [True]
+    assert model.model.layers[2].self_attn.attention_flags == [False]
 
 
 def test_tokenization_keeps_response_offsets_aligned_with_ragtruth_labels():
@@ -274,10 +289,19 @@ def test_missing_selected_layer_attention_stops_on_the_first_sample(
         ],
     )
 
-    class NoAttentionLayer(torch.nn.Module):
+    class NoAttentionModule(torch.nn.Module):
         def forward(self, hidden_states, **kwargs):
             del kwargs
-            return (hidden_states,)
+            return hidden_states, None
+
+    class NoAttentionLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = NoAttentionModule()
+
+        def forward(self, hidden_states, **kwargs):
+            hidden_states, _ = self.self_attn(hidden_states, **kwargs)
+            return hidden_states
 
     class FakeBackbone(torch.nn.Module):
         def __init__(self):
