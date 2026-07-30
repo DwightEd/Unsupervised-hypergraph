@@ -111,4 +111,12 @@ printf 'Training the detector and scoring the test split...\n'
   --min-segment-length 1 \
   2>&1 | tee "$LOG_ROOT/train_unsupervised.log"
 
+printf 'Evaluating fixed predictions against held-out test labels...\n'
+"$PYTHON_BIN" -u evaluate_unsupervised_predictions.py \
+  --graph-dir "$HG_ROOT/test" \
+  --predictions "$RUN_ROOT/predictions.jsonl" \
+  --output "$RUN_ROOT/evaluation_metrics.json" \
+  2>&1 | tee "$LOG_ROOT/evaluate_unsupervised.log"
+
 printf 'Finished. Predictions: %s\n' "$RUN_ROOT/predictions.jsonl"
+printf 'Finished. Metrics: %s\n' "$RUN_ROOT/evaluation_metrics.json"

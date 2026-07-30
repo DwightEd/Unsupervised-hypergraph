@@ -12,7 +12,11 @@ The current RAGTruth pipeline:
 4. captures one selected decoder layer without retaining all-layer attention;
 5. directly writes compact sparse hypergraphs;
 6. trains the unsupervised detector and emits token, hyperedge, segment, and
-   response anomaly scores.
+   response anomaly scores;
+7. evaluates the fixed predictions against held-out response and token labels.
+
+The RAGTruth labels are only read by the final post-hoc evaluation step. They
+are not used for training, validation selection, or threshold estimation.
 
 See [REMOTE_RUN_RAGTRUTH.md](REMOTE_RUN_RAGTRUTH.md) for copy-paste remote
 commands and [UNSUPERVISED_HYPERGRAPH.md](UNSUPERVISED_HYPERGRAPH.md) for the

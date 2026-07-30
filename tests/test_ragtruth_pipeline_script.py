@@ -30,3 +30,16 @@ def test_pipeline_is_resumable_and_stops_when_a_stage_fails():
     assert 'ATTENTION_LAYER="${ATTENTION_LAYER:-14}"' in script
     assert "layer14" in script
     assert "layer24" not in script
+
+
+def test_pipeline_evaluates_predictions_after_detector_training():
+    project_dir = Path(__file__).resolve().parents[1]
+    script = (project_dir / "run_ragtruth_train_test.sh").read_text(encoding="utf-8")
+
+    detector_training = script.index("train_unsupervised_hypergraph.py")
+    evaluation = script.index("evaluate_unsupervised_predictions.py")
+
+    assert detector_training < evaluation
+    assert '--graph-dir "$HG_ROOT/test"' in script
+    assert '--predictions "$RUN_ROOT/predictions.jsonl"' in script
+    assert '--output "$RUN_ROOT/evaluation_metrics.json"' in script

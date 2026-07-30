@@ -17,7 +17,7 @@
 First-time checkout:
 
 ```bash
-cd /share/home/tm902089733300000/a903202310/lys
+cd /share/home/tm902089733300000/a903202310/lys/research
 
 git clone https://github.com/DwightEd/Unsupervised-hypergraph.git
 cd Unsupervised-hypergraph
@@ -26,7 +26,7 @@ cd Unsupervised-hypergraph
 For an existing checkout, update it instead:
 
 ```bash
-cd /share/home/tm902089733300000/a903202310/lys/Unsupervised-hypergraph
+cd /share/home/tm902089733300000/a903202310/lys/research/Unsupervised-hypergraph
 git pull --ff-only origin main
 ```
 
@@ -202,9 +202,19 @@ tail -f logs/train_unsupervised.log
 
 ## 6. Inspect results
 
+Evaluate an already completed run without rebuilding graphs or retraining:
+
+```bash
+python -u evaluate_unsupervised_predictions.py \
+  --graph-dir "$HG_ROOT/test" \
+  --predictions "$RUN_ROOT/llama2_all_tasks_layer14/predictions.jsonl" \
+  --output "$RUN_ROOT/llama2_all_tasks_layer14/evaluation_metrics.json"
+```
+
 ```bash
 ls -lh "$RUN_ROOT/llama2_all_tasks_layer14"
 cat "$RUN_ROOT/llama2_all_tasks_layer14/config.json"
+cat "$RUN_ROOT/llama2_all_tasks_layer14/evaluation_metrics.json"
 head -n 1 "$RUN_ROOT/llama2_all_tasks_layer14/predictions.jsonl" \
   | python -m json.tool
 ```
@@ -214,6 +224,9 @@ Outputs:
 - `model.pt`: detector weights and self-supervised loss history
 - `config.json`: hyperparameters and unlabeled MAD thresholds
 - `predictions.jsonl`: token, hyperedge, segment, and response anomaly scores
+- `evaluation_metrics.json`: overall and per-task response/token AUROC, AUPR,
+  precision, recall, F1, accuracy, specificity, balanced accuracy, and
+  confusion matrices
 
 RAGTruth labels are stored in each graph for evaluation but are not read by the
 unsupervised training objective, validation selection, or threshold estimator.
