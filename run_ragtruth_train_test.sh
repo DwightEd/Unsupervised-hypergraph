@@ -70,7 +70,7 @@ printf 'Building train hypergraphs...\n'
   --tau "$ATTENTION_TAU" \
   --top-k "$HYPEREDGE_TOP_K" \
   --device cuda \
-  --attn-implementation sdpa \
+  --attn-implementation eager \
   --dtype "$DTYPE" \
   2>&1 | tee "$LOG_ROOT/build_train_hypergraphs.log"
 
@@ -87,7 +87,7 @@ printf 'Building test hypergraphs...\n'
   --tau "$ATTENTION_TAU" \
   --top-k "$HYPEREDGE_TOP_K" \
   --device cuda \
-  --attn-implementation sdpa \
+  --attn-implementation eager \
   --dtype "$DTYPE" \
   2>&1 | tee "$LOG_ROOT/build_test_hypergraphs.log"
 

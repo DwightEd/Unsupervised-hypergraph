@@ -25,3 +25,5 @@ def test_pipeline_is_resumable_and_stops_when_a_stage_fails():
     assert "set -euo pipefail" in script
     assert "--overwrite" not in script
     assert 'CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"' in script
+    assert "--attn-implementation eager" in script
+    assert "--attn-implementation sdpa" not in script

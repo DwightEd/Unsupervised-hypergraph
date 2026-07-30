@@ -102,7 +102,7 @@ CUDA_VISIBLE_DEVICES=0 python -u get_response_attention.py \
   --attention-layer 24 \
   --max-length 1024 \
   --device cuda \
-  --attn-implementation sdpa \
+  --attn-implementation eager \
   --dtype auto \
   --max-samples 2 \
   --fail-fast
@@ -115,10 +115,9 @@ ls -lh "$HG_ROOT/smoke"
 cat "$HG_ROOT/smoke/manifest.json"
 ```
 
-With `--attn-implementation sdpa`, Transformers 4.46.3 may print one warning
-that the selected layer is falling back to manual attention. This is expected:
-the other layers remain on SDPA, while only the requested layer materializes
-and returns its attention weights.
+`--attn-implementation eager` is required here because the pipeline needs the
+selected layer to return its attention weights. Some Llama/Transformers
+combinations do not return them under SDPA.
 
 ## 4. Build all train and test hypergraphs
 
@@ -137,7 +136,7 @@ CUDA_VISIBLE_DEVICES=0 nohup python -u get_response_attention.py \
   --tau 0.05 \
   --top-k 16 \
   --device cuda \
-  --attn-implementation sdpa \
+  --attn-implementation eager \
   --dtype auto \
   > logs/build_train_hypergraphs.log 2>&1 &
 
@@ -160,7 +159,7 @@ CUDA_VISIBLE_DEVICES=0 nohup python -u get_response_attention.py \
   --tau 0.05 \
   --top-k 16 \
   --device cuda \
-  --attn-implementation sdpa \
+  --attn-implementation eager \
   --dtype auto \
   > logs/build_test_hypergraphs.log 2>&1 &
 

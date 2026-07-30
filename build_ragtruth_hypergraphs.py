@@ -11,6 +11,10 @@ from typing import Any
 import torch
 
 
+class AttentionCaptureError(RuntimeError):
+    """The observer configuration cannot return the requested attention."""
+
+
 def _normalized_name(value: str) -> str:
     return "".join(character for character in value.casefold() if character.isalnum())
 
@@ -201,7 +205,7 @@ def extract_selected_layer_attention(
         kwargs["output_attentions"] = True
         outputs = original_forward(*args, **kwargs)
         if not isinstance(outputs, tuple) or len(outputs) < 2 or outputs[1] is None:
-            raise RuntimeError(
+            raise AttentionCaptureError(
                 "selected layer did not return attention; load the model with "
                 "attn_implementation='eager'"
             )
@@ -224,10 +228,10 @@ def extract_selected_layer_attention(
             del selected_layer.forward
 
     if "attention" not in captured:
-        raise RuntimeError("selected layer attention was not captured")
+        raise AttentionCaptureError("selected layer attention was not captured")
     attention = captured["attention"]
     if attention.ndim != 4 or attention.size(0) != 1:
-        raise ValueError(
+        raise AttentionCaptureError(
             "captured attention must have shape [1, heads, tokens, tokens]"
         )
     return attention[0].detach()
@@ -371,10 +375,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--attn-implementation",
         choices=("sdpa", "eager"),
-        default="sdpa",
+        default="eager",
         help=(
-            "Use SDPA for ordinary layers; the selected layer automatically "
-            "falls back to attention-producing eager computation."
+            "Attention backend. Use eager when attention weights are required; "
+            "SDPA support depends on the installed model implementation."
         ),
     )
     parser.add_argument(
@@ -560,6 +564,8 @@ def main() -> None:
             torch.save(graph, output_path)
             saved += 1
         except torch.cuda.OutOfMemoryError:
+            raise
+        except AttentionCaptureError:
             raise
         except (RuntimeError, ValueError, IndexError) as error:
             if args.fail_fast:

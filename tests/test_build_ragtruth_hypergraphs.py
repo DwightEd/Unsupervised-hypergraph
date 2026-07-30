@@ -1,3 +1,4 @@
+import argparse
 import json
 import subprocess
 import sys
@@ -6,6 +7,7 @@ from pathlib import Path
 import pytest
 import torch
 
+import build_ragtruth_hypergraphs as ragtruth_builder
 from build_ragtruth_hypergraphs import (
     attention_to_hypergraph,
     extract_selected_layer_attention,
@@ -247,3 +249,90 @@ def test_original_attention_entrypoint_exposes_the_ragtruth_cli():
     assert "--dataset-dir" in result.stdout
     assert "--model-path" in result.stdout
     assert "--attn-implementation" in result.stdout
+
+
+def test_missing_selected_layer_attention_stops_on_the_first_sample(
+    tmp_path,
+    monkeypatch,
+):
+    _write_jsonl(
+        tmp_path / "source_info.jsonl",
+        [{"source_id": "s1", "task_type": "QA", "prompt": "question"}],
+    )
+    _write_jsonl(
+        tmp_path / "response.jsonl",
+        [
+            {
+                "id": response_id,
+                "source_id": "s1",
+                "model": "Llama-2-7B-chat",
+                "split": "train",
+                "response": "answer",
+                "labels": [],
+            }
+            for response_id in ("r1", "r2")
+        ],
+    )
+
+    class NoAttentionLayer(torch.nn.Module):
+        def forward(self, hidden_states, **kwargs):
+            del kwargs
+            return (hidden_states,)
+
+    class FakeBackbone(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([NoAttentionLayer()])
+
+    class NoAttentionModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = FakeBackbone()
+            self.call_count = 0
+
+        def forward(self, input_ids, **kwargs):
+            del kwargs
+            self.call_count += 1
+            return self.model.layers[0](input_ids.float())
+
+    class FakeTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            del messages, kwargs
+            return [1, 2]
+
+        def __call__(self, text, **kwargs):
+            del text, kwargs
+            return {"input_ids": [3], "offset_mapping": [(0, 6)]}
+
+    model = NoAttentionModel()
+    args = argparse.Namespace(
+        dataset_dir=tmp_path,
+        model_path=tmp_path / "model",
+        output_dir=tmp_path / "graphs",
+        split="train",
+        generator_model="llama-2-7b-chat",
+        task_type="all",
+        attention_layer=0,
+        max_length=16,
+        tau=0.05,
+        top_k=4,
+        device="cpu",
+        attn_implementation="sdpa",
+        dtype="float32",
+        system_prompt="system",
+        start_index=0,
+        max_samples=None,
+        overwrite=False,
+        fail_fast=False,
+    )
+    monkeypatch.setattr(ragtruth_builder, "_parse_args", lambda: args)
+    monkeypatch.setattr(
+        ragtruth_builder,
+        "_load_observer",
+        lambda *unused: (model, FakeTokenizer()),
+    )
+
+    with pytest.raises(RuntimeError, match="selected layer did not return attention"):
+        ragtruth_builder.main()
+
+    assert model.call_count == 1

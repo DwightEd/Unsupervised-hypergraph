@@ -105,7 +105,7 @@ python get_response_attention.py \
   --attention-layer 24 \
   --max-length 1024 \
   --device cuda \
-  --attn-implementation sdpa
+  --attn-implementation eager
 ```
 
 This entrypoint now joins `source_info.jsonl` and `response.jsonl`, aligns the
