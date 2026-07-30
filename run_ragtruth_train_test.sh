@@ -7,12 +7,11 @@ cd "$SCRIPT_DIR"
 
 DATA_ROOT="${DATA_ROOT:-/share/home/tm902089733300000/a903202310/lys/data/RAGTruth/dataset}"
 MODEL_PATH="${MODEL_PATH:-/share/home/tm902089733300000/a903202310/lys/models/Meta-Llama-3.1-8B-Instruct}"
-HG_ROOT="${HG_ROOT:-/share/home/tm902089733300000/a903202310/lys/data/RAGTruth/hypergraphs_llama31_observer_llama2_7b_layer14}"
-RUN_ROOT="${RUN_ROOT:-/share/home/tm902089733300000/a903202310/lys/outputs/unsupervised_hypergraph/llama2_all_tasks_layer14}"
+HG_ROOT="${HG_ROOT:-/share/home/tm902089733300000/a903202310/lys/data/RAGTruth/hypergraphs_llama31_observer_llama2_7b_layer14_full_context}"
+RUN_ROOT="${RUN_ROOT:-/share/home/tm902089733300000/a903202310/lys/outputs/unsupervised_hypergraph/llama2_all_tasks_layer14_full_context}"
 LOG_ROOT="${LOG_ROOT:-$SCRIPT_DIR/logs}"
 
 ATTENTION_LAYER="${ATTENTION_LAYER:-14}"
-MAX_LENGTH="${MAX_LENGTH:-1024}"
 ATTENTION_TAU="${ATTENTION_TAU:-0.05}"
 HYPEREDGE_TOP_K="${HYPEREDGE_TOP_K:-16}"
 DTYPE="${DTYPE:-auto}"
@@ -66,12 +65,12 @@ printf 'Building train hypergraphs...\n'
   --generator-model llama-2-7b-chat \
   --task-type all \
   --attention-layer "$ATTENTION_LAYER" \
-  --max-length "$MAX_LENGTH" \
   --tau "$ATTENTION_TAU" \
   --top-k "$HYPEREDGE_TOP_K" \
   --device cuda \
   --attn-implementation eager \
   --dtype "$DTYPE" \
+  --fail-fast \
   2>&1 | tee "$LOG_ROOT/build_train_hypergraphs.log"
 
 printf 'Building test hypergraphs...\n'
@@ -83,12 +82,12 @@ printf 'Building test hypergraphs...\n'
   --generator-model llama-2-7b-chat \
   --task-type all \
   --attention-layer "$ATTENTION_LAYER" \
-  --max-length "$MAX_LENGTH" \
   --tau "$ATTENTION_TAU" \
   --top-k "$HYPEREDGE_TOP_K" \
   --device cuda \
   --attn-implementation eager \
   --dtype "$DTYPE" \
+  --fail-fast \
   2>&1 | tee "$LOG_ROOT/build_test_hypergraphs.log"
 
 printf 'Training the detector and scoring the test split...\n'

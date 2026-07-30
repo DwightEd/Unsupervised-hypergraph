@@ -62,8 +62,8 @@ PY
 ```bash
 export DATA_ROOT=/share/home/tm902089733300000/a903202310/lys/data/RAGTruth/dataset
 export MODEL_PATH=/share/home/tm902089733300000/a903202310/lys/models/Meta-Llama-3.1-8B-Instruct
-export HG_ROOT=/share/home/tm902089733300000/a903202310/lys/data/RAGTruth/hypergraphs_llama31_observer_llama2_7b_layer14
-export RUN_ROOT=/share/home/tm902089733300000/a903202310/lys/outputs/unsupervised_hypergraph
+export HG_ROOT=/share/home/tm902089733300000/a903202310/lys/data/RAGTruth/hypergraphs_llama31_observer_llama2_7b_layer14_full_context
+export RUN_ROOT=/share/home/tm902089733300000/a903202310/lys/outputs/unsupervised_hypergraph/llama2_all_tasks_layer14_full_context
 
 mkdir -p "$HG_ROOT/train" "$HG_ROOT/test" "$RUN_ROOT" logs
 ```
@@ -100,7 +100,6 @@ CUDA_VISIBLE_DEVICES=0 python -u get_response_attention.py \
   --generator-model llama-2-7b-chat \
   --task-type all \
   --attention-layer 14 \
-  --max-length 1024 \
   --device cuda \
   --attn-implementation eager \
   --dtype auto \
@@ -119,6 +118,10 @@ cat "$HG_ROOT/smoke/manifest.json"
 selected layer to return its attention weights. Some Llama/Transformers
 combinations do not return them under SDPA.
 
+The complete RAGTruth prompt and response are used. The builder does not add a
+system prompt and has no truncation option. If a complete sample exceeds the
+observer's context window, the run stops instead of modifying or skipping it.
+
 ## 4. Build all train and test hypergraphs
 
 Train split:
@@ -132,12 +135,12 @@ CUDA_VISIBLE_DEVICES=0 nohup python -u get_response_attention.py \
   --generator-model llama-2-7b-chat \
   --task-type all \
   --attention-layer 14 \
-  --max-length 1024 \
   --tau 0.05 \
   --top-k 16 \
   --device cuda \
   --attn-implementation eager \
   --dtype auto \
+  --fail-fast \
   > logs/build_train_hypergraphs.log 2>&1 &
 
 echo $!
@@ -155,12 +158,12 @@ CUDA_VISIBLE_DEVICES=0 nohup python -u get_response_attention.py \
   --generator-model llama-2-7b-chat \
   --task-type all \
   --attention-layer 14 \
-  --max-length 1024 \
   --tau 0.05 \
   --top-k 16 \
   --device cuda \
   --attn-implementation eager \
   --dtype auto \
+  --fail-fast \
   > logs/build_test_hypergraphs.log 2>&1 &
 
 echo $!
@@ -180,7 +183,7 @@ This command directly writes the compact hypergraphs. Do not run
 CUDA_VISIBLE_DEVICES=0 nohup python -u train_unsupervised_hypergraph.py \
   --train-dir "$HG_ROOT/train" \
   --test-dir "$HG_ROOT/test" \
-  --output-dir "$RUN_ROOT/llama2_all_tasks_layer14" \
+  --output-dir "$RUN_ROOT" \
   --device cuda \
   --epochs 30 \
   --patience 5 \
@@ -207,15 +210,15 @@ Evaluate an already completed run without rebuilding graphs or retraining:
 ```bash
 python -u evaluate_unsupervised_predictions.py \
   --graph-dir "$HG_ROOT/test" \
-  --predictions "$RUN_ROOT/llama2_all_tasks_layer14/predictions.jsonl" \
-  --output "$RUN_ROOT/llama2_all_tasks_layer14/evaluation_metrics.json"
+  --predictions "$RUN_ROOT/predictions.jsonl" \
+  --output "$RUN_ROOT/evaluation_metrics.json"
 ```
 
 ```bash
-ls -lh "$RUN_ROOT/llama2_all_tasks_layer14"
-cat "$RUN_ROOT/llama2_all_tasks_layer14/config.json"
-cat "$RUN_ROOT/llama2_all_tasks_layer14/evaluation_metrics.json"
-head -n 1 "$RUN_ROOT/llama2_all_tasks_layer14/predictions.jsonl" \
+ls -lh "$RUN_ROOT"
+cat "$RUN_ROOT/config.json"
+cat "$RUN_ROOT/evaluation_metrics.json"
+head -n 1 "$RUN_ROOT/predictions.jsonl" \
   | python -m json.tool
 ```
 

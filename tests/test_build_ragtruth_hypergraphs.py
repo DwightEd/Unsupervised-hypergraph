@@ -14,7 +14,6 @@ from build_ragtruth_hypergraphs import (
     labels_from_offsets,
     load_ragtruth_samples,
     tokenize_ragtruth_sample,
-    truncate_prompt_response,
 )
 
 
@@ -94,27 +93,44 @@ def test_character_spans_are_mapped_to_overlapping_response_tokens():
     assert labels.tolist() == [1.0, 1.0, 1.0, 0.0]
 
 
-def test_truncation_keeps_the_complete_response_and_most_recent_prompt_tokens():
-    input_ids, response_idx, labels = truncate_prompt_response(
-        prompt_ids=[1, 2, 3, 4, 5, 6],
-        response_ids=[7, 8, 9],
-        response_labels=torch.tensor([0.0, 1.0, 0.0]),
-        max_length=5,
+def test_tokenization_preserves_the_entire_prompt_and_response():
+    class FakeTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            assert messages == [{"role": "user", "content": "unchanged prompt"}]
+            assert kwargs["add_generation_prompt"] is True
+            return [1, 2, 3, 4, 5, 6]
+
+        def __call__(self, text, **kwargs):
+            assert text == "answer"
+            assert kwargs["add_special_tokens"] is False
+            return {
+                "input_ids": [7, 8, 9],
+                "offset_mapping": [(0, 2), (2, 4), (4, 6)],
+            }
+
+    input_ids, response_idx, labels = tokenize_ragtruth_sample(
+        FakeTokenizer(),
+        {
+            "prompt": "unchanged prompt",
+            "response": "answer",
+            "labels": [{"start": 2, "end": 4}],
+        },
     )
 
-    assert input_ids.tolist() == [5, 6, 7, 8, 9]
-    assert response_idx == 2
-    assert labels.tolist() == [0.0, 0.0, 0.0, 1.0, 0.0]
+    assert input_ids.tolist() == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert response_idx == 6
+    assert labels.tolist() == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
 
 
-def test_truncation_rejects_a_response_that_leaves_no_prompt_context():
-    with pytest.raises(ValueError, match="response"):
-        truncate_prompt_response(
-            prompt_ids=[1, 2],
-            response_ids=[3, 4, 5],
-            response_labels=torch.zeros(3),
-            max_length=3,
-        )
+def test_full_input_beyond_model_context_is_rejected_instead_of_truncated():
+    class FakeConfig:
+        max_position_embeddings = 8
+
+    class FakeModel:
+        config = FakeConfig()
+
+    with pytest.raises(RuntimeError, match="9.*8.*not truncate"):
+        ragtruth_builder.validate_context_length(FakeModel(), 9)
 
 
 def test_attention_is_compacted_into_response_centered_hyperedges():
@@ -240,8 +256,6 @@ def test_tokenization_keeps_response_offsets_aligned_with_ragtruth_labels():
             "response": "abcd",
             "labels": [{"start": 2, "end": 4}],
         },
-        max_length=8,
-        system_prompt="system",
     )
 
     assert input_ids.tolist() == [1, 2, 3, 4, 5]
@@ -264,6 +278,8 @@ def test_original_attention_entrypoint_exposes_the_ragtruth_cli():
     assert "--dataset-dir" in result.stdout
     assert "--model-path" in result.stdout
     assert "--attn-implementation" in result.stdout
+    assert "--max-length" not in result.stdout
+    assert "--system-prompt" not in result.stdout
 
 
 def test_missing_selected_layer_attention_stops_on_the_first_sample(
@@ -337,13 +353,11 @@ def test_missing_selected_layer_attention_stops_on_the_first_sample(
         generator_model="llama-2-7b-chat",
         task_type="all",
         attention_layer=0,
-        max_length=16,
         tau=0.05,
         top_k=4,
         device="cpu",
         attn_implementation="sdpa",
         dtype="float32",
-        system_prompt="system",
         start_index=0,
         max_samples=None,
         overwrite=False,

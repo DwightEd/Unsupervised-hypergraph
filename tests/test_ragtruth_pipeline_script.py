@@ -16,6 +16,11 @@ def test_pipeline_builds_train_and_test_graphs_before_training_detector():
     assert "/models/Meta-Llama-3.1-8B-Instruct" in script
     assert "--max-samples" not in script
     assert "/smoke" not in script
+    assert "MAX_LENGTH" not in script
+    assert "--max-length" not in script
+    assert "--system-prompt" not in script
+    assert script.count("--fail-fast") == 2
+    assert "full_context" in script
 
 
 def test_pipeline_is_resumable_and_stops_when_a_stage_fails():

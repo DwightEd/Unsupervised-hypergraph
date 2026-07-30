@@ -15,6 +15,10 @@ class AttentionCaptureError(RuntimeError):
     """The observer configuration cannot return the requested attention."""
 
 
+class ContextLengthError(RuntimeError):
+    """The complete sample does not fit the observer model context."""
+
+
 def _normalized_name(value: str) -> str:
     return "".join(character for character in value.casefold() if character.isalnum())
 
@@ -101,34 +105,6 @@ def labels_from_offsets(
     return labels
 
 
-def truncate_prompt_response(
-    prompt_ids: list[int],
-    response_ids: list[int],
-    response_labels: torch.Tensor,
-    *,
-    max_length: int,
-) -> tuple[torch.Tensor, int, torch.Tensor]:
-    """Keep a complete response and the most recent prompt tokens."""
-    if max_length <= 1:
-        raise ValueError("max_length must be greater than one")
-    if len(response_ids) != response_labels.numel():
-        raise ValueError("response labels must align with response token ids")
-    if len(response_ids) >= max_length:
-        raise ValueError("response is too long to retain prompt context")
-
-    prompt_budget = max_length - len(response_ids)
-    kept_prompt = prompt_ids[-prompt_budget:]
-    input_ids = torch.tensor(kept_prompt + response_ids, dtype=torch.long)
-    response_idx = len(kept_prompt)
-    token_labels = torch.cat(
-        [
-            torch.zeros(response_idx, dtype=torch.float32),
-            response_labels.to(torch.float32),
-        ]
-    )
-    return input_ids, response_idx, token_labels
-
-
 def _token_ids_list(values: Any) -> list[int]:
     if torch.is_tensor(values):
         return [int(value) for value in values.reshape(-1).tolist()]
@@ -140,15 +116,9 @@ def _token_ids_list(values: Any) -> list[int]:
 def tokenize_ragtruth_sample(
     tokenizer: Any,
     sample: dict[str, Any],
-    *,
-    max_length: int,
-    system_prompt: str,
 ) -> tuple[torch.Tensor, int, torch.Tensor]:
-    """Create an exact prompt/response boundary and aligned response labels."""
-    messages: list[dict[str, str]] = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": str(sample["prompt"])})
+    """Tokenize the complete, unmodified prompt and response."""
+    messages = [{"role": "user", "content": str(sample["prompt"])}]
     prompt_ids = _token_ids_list(
         tokenizer.apply_chat_template(
             messages,
@@ -166,12 +136,34 @@ def tokenize_ragtruth_sample(
     response_ids = _token_ids_list(response_encoding["input_ids"])
     offsets = [tuple(offset) for offset in response_encoding["offset_mapping"]]
     response_labels = labels_from_offsets(offsets, sample.get("labels", []))
-    return truncate_prompt_response(
-        prompt_ids,
-        response_ids,
-        response_labels,
-        max_length=max_length,
+    if len(response_ids) != response_labels.numel():
+        raise ValueError("response labels must align with response token ids")
+
+    response_idx = len(prompt_ids)
+    return (
+        torch.tensor(prompt_ids + response_ids, dtype=torch.long),
+        response_idx,
+        torch.cat(
+            [
+                torch.zeros(response_idx, dtype=torch.float32),
+                response_labels.to(torch.float32),
+            ]
+        ),
     )
+
+
+def validate_context_length(model: torch.nn.Module, input_length: int) -> None:
+    """Reject an over-limit full sample without modifying its tokens."""
+    config = getattr(model, "config", None)
+    context_limit = getattr(config, "max_position_embeddings", None)
+    if context_limit is None:
+        return
+    context_limit = int(context_limit)
+    if context_limit > 0 and input_length > context_limit:
+        raise ContextLengthError(
+            f"full input length {input_length} exceeds model context limit "
+            f"{context_limit}; input was not truncated"
+        )
 
 
 def extract_selected_layer_attention(
@@ -373,7 +365,6 @@ def _parse_args() -> argparse.Namespace:
         default="all",
     )
     parser.add_argument("--attention-layer", type=int, default=14)
-    parser.add_argument("--max-length", type=int, default=1024)
     parser.add_argument("--tau", type=float, default=0.05)
     parser.add_argument("--top-k", type=int, default=16)
     parser.add_argument("--device", default="cuda")
@@ -390,10 +381,6 @@ def _parse_args() -> argparse.Namespace:
         "--dtype",
         choices=("auto", "float16", "bfloat16", "float32"),
         default="auto",
-    )
-    parser.add_argument(
-        "--system-prompt",
-        default="You are a helpful assistant.",
     )
     parser.add_argument("--start-index", type=int, default=0)
     parser.add_argument("--max-samples", type=int)
@@ -461,18 +448,12 @@ def build_sample_hypergraph(
     sample: dict[str, Any],
     *,
     device: torch.device,
-    max_length: int,
-    system_prompt: str,
     attention_layer: int,
     tau: float,
     top_k: int,
 ) -> dict[str, Any]:
-    input_ids, response_idx, token_labels = tokenize_ragtruth_sample(
-        tokenizer,
-        sample,
-        max_length=max_length,
-        system_prompt=system_prompt,
-    )
+    input_ids, response_idx, token_labels = tokenize_ragtruth_sample(tokenizer, sample)
+    validate_context_length(model, input_ids.numel())
     model_input = input_ids.unsqueeze(0).to(device)
     attention_mask = torch.ones_like(model_input)
     attention = extract_selected_layer_attention(
@@ -560,8 +541,6 @@ def main() -> None:
                 tokenizer,
                 sample,
                 device=device,
-                max_length=args.max_length,
-                system_prompt=args.system_prompt,
                 attention_layer=args.attention_layer,
                 tau=args.tau,
                 top_k=args.top_k,
@@ -570,7 +549,7 @@ def main() -> None:
             saved += 1
         except torch.cuda.OutOfMemoryError:
             raise
-        except AttentionCaptureError:
+        except (AttentionCaptureError, ContextLengthError):
             raise
         except (RuntimeError, ValueError, IndexError) as error:
             if args.fail_fast:
@@ -585,7 +564,7 @@ def main() -> None:
         "generator_model": args.generator_model,
         "task_type": args.task_type,
         "attention_layer": args.attention_layer,
-        "max_length": args.max_length,
+        "input_policy": "full_context_no_truncation",
         "tau": args.tau,
         "top_k": args.top_k,
         "dtype": str(dtype),

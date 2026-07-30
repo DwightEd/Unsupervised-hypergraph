@@ -103,9 +103,9 @@ python get_response_attention.py \
   --generator-model llama-2-7b-chat \
   --task-type all \
   --attention-layer 14 \
-  --max-length 1024 \
   --device cuda \
-  --attn-implementation eager
+  --attn-implementation eager \
+  --fail-fast
 ```
 
 This entrypoint now joins `source_info.jsonl` and `response.jsonl`, aligns the
