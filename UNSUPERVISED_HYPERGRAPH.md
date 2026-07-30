@@ -91,6 +91,34 @@ deviation:
 
 ## Usage
 
+For raw RAGTruth data, first build the compact hypergraphs directly through
+the project's original attention-extraction entrypoint:
+
+```bash
+python get_response_attention.py \
+  --dataset-dir /path/to/RAGTruth/dataset \
+  --model-path /path/to/Meta-Llama-3.1-8B-Instruct \
+  --output-dir /path/to/hypergraphs/train \
+  --split train \
+  --generator-model llama-2-7b-chat \
+  --task-type all \
+  --attention-layer 24 \
+  --max-length 1024 \
+  --device cuda \
+  --attn-implementation sdpa
+```
+
+This entrypoint now joins `source_info.jsonl` and `response.jsonl`, aligns the
+RAGTruth character spans with response tokens, captures only the requested
+observer-model layer, and writes the fields consumed by the unsupervised
+trainer. The intermediate all-layer attention dump and
+`processed_hypergraph.py` are not part of this path.
+
+Complete commands for the configured remote paths are in
+[`REMOTE_RUN_RAGTRUTH.md`](REMOTE_RUN_RAGTRUTH.md).
+
+Then train the label-free detector:
+
 ```powershell
 python train_unsupervised_hypergraph.py `
   --train-dir hypergraphs_cpu_mp/RAGtruth/Mistral-7B-Instruct-v0.3/train_layer24_QA `
