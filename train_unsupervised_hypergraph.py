@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
+import os
 import random
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +29,18 @@ from unsupervised_hypergraph import (
     prepare_graph,
     robust_reference_distribution,
     score_hypergraph,
+)
+
+PIPELINE_SOURCE_FILES = (
+    "build_ragtruth_hypergraphs.py",
+    "get_response_attention.py",
+    "validate_ragtruth_hypergraphs.py",
+    "train_unsupervised_hypergraph.py",
+    "unsupervised_hypergraph.py",
+    "train_hypergraph.py",
+    "hypergraph_anomaly_scoring.py",
+    "evaluate_unsupervised_predictions.py",
+    "run_ragtruth_train_test.sh",
 )
 
 
@@ -343,6 +358,9 @@ def build_prediction(
     response_mode: str,
     top_k: int,
     min_segment_length: int,
+    extraction_fingerprint: str | None = None,
+    checkpoint_sha256: str | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Build token, hyperedge, segment, and response anomaly output."""
 
@@ -367,7 +385,7 @@ def build_prediction(
         node_threshold,
         min_length=min_segment_length,
     )
-    return {
+    prediction = {
         "sample": sample_name,
         "response_idx": response_idx,
         "node_threshold": node_threshold,
@@ -382,6 +400,64 @@ def build_prediction(
         # separate avoids a response-length-dependent any-token false-positive.
         "is_anomalous_response": scores.response > response_threshold,
     }
+    if extraction_fingerprint is not None:
+        prediction["extraction_fingerprint"] = extraction_fingerprint
+    if checkpoint_sha256 is not None:
+        prediction["checkpoint_sha256"] = checkpoint_sha256
+    if run_id is not None:
+        prediction["run_id"] = run_id
+    return prediction
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _stable_fingerprint(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _git_revision(project_dir: Path) -> str:
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=project_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    revision = result.stdout.strip()
+    if len(revision) != 40:
+        raise RuntimeError("git rev-parse did not return a full commit id")
+    return revision
+
+
+def _atomic_text_write(path: Path, text: str) -> None:
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _atomic_torch_save(path: Path, payload: dict[str, Any]) -> None:
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        torch.save(payload, temporary)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _validation_loss(
@@ -588,6 +664,14 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--train-dir", type=Path, required=True)
     parser.add_argument("--test-dir", type=Path)
     parser.add_argument(
+        "--allow-unvalidated-artifacts",
+        action="store_true",
+        help=(
+            "Bypass extraction validation only for unit/smoke tests. Formal "
+            "training requires validation_report.json in train and test dirs."
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("unsupervised_hypergraph_outputs"),
@@ -642,6 +726,113 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def require_validated_graph_directory(
+    graph_dir: Path,
+    *,
+    expected_split: str,
+) -> dict[str, Any]:
+    """Reject graph directories without a matching fail-closed validation report."""
+
+    graph_dir = graph_dir.resolve()
+    report_path = graph_dir / "validation_report.json"
+    manifest_path = graph_dir / "manifest.json"
+    if not report_path.is_file() or not manifest_path.is_file():
+        raise RuntimeError(
+            f"{graph_dir} has no manifest.json and validation_report.json; "
+            "run validate_ragtruth_hypergraphs.py before training"
+        )
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if report.get("status") != "pass":
+        raise RuntimeError(f"{report_path} does not contain a passing validation")
+    if report.get("split") != expected_split:
+        raise RuntimeError(
+            f"{report_path} split={report.get('split')!r}, "
+            f"expected {expected_split!r}"
+        )
+    if Path(str(report.get("graph_dir", ""))).resolve() != graph_dir:
+        raise RuntimeError(f"{report_path} graph_dir mismatch")
+    if manifest.get("state") != "complete" or not bool(
+        manifest.get("complete_no_truncation")
+    ):
+        raise RuntimeError(f"{manifest_path} is not a complete no-truncation run")
+    if report.get("manifest_sha256") != _sha256_file(manifest_path):
+        raise RuntimeError("validation report is stale for the current manifest")
+    fingerprint = manifest.get("extraction_fingerprint")
+    if not fingerprint or report.get("extraction_fingerprint") != fingerprint:
+        raise RuntimeError("manifest/validation extraction fingerprints differ")
+    graph_count = len(list(graph_dir.glob("*.pt")))
+    if graph_count <= 0:
+        raise RuntimeError(f"{graph_dir} contains no .pt graph artifacts")
+    if int(report.get("graph_files", -1)) != graph_count:
+        raise RuntimeError("validation report graph count is stale")
+    if int(report.get("invalid", -1)) != 0 or int(
+        report.get("truncated", -1)
+    ) != 0:
+        raise RuntimeError("validation report contains invalid/truncated artifacts")
+    if report.get("input_policy") != "full_context_no_truncation":
+        raise RuntimeError("validation report input policy is not full context")
+    if (
+        report.get("construction_policy")
+        != "original_layer_head_response_hyperedges"
+    ):
+        raise RuntimeError("validation report construction policy is not original")
+    if report.get("quality_policy") != "official_good_only":
+        raise RuntimeError("validation report quality policy is not official-good-only")
+    if (
+        report.get("label_policy")
+        != "all_ragtruth_spans_including_implicit_true"
+    ):
+        raise RuntimeError("validation report label policy is not official-compatible")
+    expected_files = manifest.get("expected_files")
+    if not isinstance(expected_files, list) or set(expected_files) != {
+        path.name for path in graph_dir.glob("*.pt")
+    }:
+        raise RuntimeError("manifest expected-file inventory is stale")
+    stored_hashes = manifest.get("graph_files_sha256")
+    if not isinstance(stored_hashes, dict) or set(stored_hashes) != set(
+        expected_files
+    ):
+        raise RuntimeError("manifest graph-file hash inventory is invalid")
+    for name in expected_files:
+        if _sha256_file(graph_dir / name) != stored_hashes[name]:
+            raise RuntimeError(f"{graph_dir / name} differs from its manifest hash")
+    if report.get("graph_inventory_fingerprint") != _stable_fingerprint(
+        stored_hashes
+    ):
+        raise RuntimeError("validation report graph inventory is stale")
+    return report
+
+
+def require_compatible_extraction_manifests(
+    train_manifest: dict[str, Any],
+    test_manifest: dict[str, Any],
+) -> None:
+    """Require train/test graphs to differ only by the declared split."""
+
+    train_spec = train_manifest.get("extraction_spec")
+    test_spec = test_manifest.get("extraction_spec")
+    if not isinstance(train_spec, dict) or not isinstance(test_spec, dict):
+        raise RuntimeError("train/test manifests must contain extraction specs")
+    if train_spec.get("split") != "train" or test_spec.get("split") != "test":
+        raise RuntimeError("train/test extraction specs declare the wrong splits")
+
+    train_invariants = dict(train_spec)
+    test_invariants = dict(test_spec)
+    train_invariants.pop("split")
+    test_invariants.pop("split")
+    if train_invariants != test_invariants:
+        differing_keys = sorted(
+            key
+            for key in train_invariants.keys() | test_invariants.keys()
+            if train_invariants.get(key) != test_invariants.get(key)
+        )
+        raise RuntimeError(
+            "train/test extraction specifications differ outside split: "
+            + ", ".join(differing_keys)
+        )
+
+
 def _select_device(requested: str) -> torch.device:
     if requested == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -656,6 +847,39 @@ def main() -> None:
     random.seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
+
+    train_validation: dict[str, Any] | None = None
+    test_validation: dict[str, Any] | None = None
+    if not args.allow_unvalidated_artifacts:
+        train_validation = require_validated_graph_directory(
+            args.train_dir,
+            expected_split="train",
+        )
+        if args.test_dir:
+            test_validation = require_validated_graph_directory(
+                args.test_dir,
+                expected_split="test",
+            )
+        train_manifest = json.loads(
+            (args.train_dir / "manifest.json").read_text(encoding="utf-8")
+        )
+        train_response_ids = set(train_manifest.get("response_ids", []))
+        if len(train_response_ids) != len(train_manifest.get("response_ids", [])):
+            raise RuntimeError("training manifest contains duplicate response ids")
+        if args.test_dir:
+            test_manifest = json.loads(
+                (args.test_dir / "manifest.json").read_text(encoding="utf-8")
+            )
+            require_compatible_extraction_manifests(
+                train_manifest,
+                test_manifest,
+            )
+            test_response_ids = set(test_manifest.get("response_ids", []))
+            overlap = sorted(train_response_ids & test_response_ids)
+            if overlap:
+                raise RuntimeError(
+                    f"train/test response-id overlap detected: {overlap[:10]}"
+                )
 
     all_train_files = sorted(args.train_dir.glob("*.pt"))
     fit_files, val_files, calibration_files = split_files(
@@ -769,6 +993,11 @@ def main() -> None:
     config["fit_files"] = len(fit_files)
     config["validation_files"] = len(val_files)
     config["calibration_files"] = len(calibration_files)
+    config["fit_file_names"] = [path.name for path in fit_files]
+    config["validation_file_names"] = [path.name for path in val_files]
+    config["calibration_file_names"] = [
+        path.name for path in calibration_files
+    ]
     config["checkpoint_selection_split"] = (
         "validation" if val_files else "fit_fallback"
     )
@@ -779,8 +1008,37 @@ def main() -> None:
     config["hyperedge_attr_dim"] = hyperedge_dim
     config["embedding_dim"] = int(reference.center.numel())
     config["normalization"] = normalization.as_dict()
-
-    torch.save(
+    project_dir = Path(__file__).resolve().parent
+    config["git_commit"] = _git_revision(project_dir)
+    config["training_source_sha256"] = {
+        name: _sha256_file(project_dir / name)
+        for name in PIPELINE_SOURCE_FILES
+    }
+    config["train_extraction_fingerprint"] = (
+        train_validation["extraction_fingerprint"]
+        if train_validation is not None
+        else None
+    )
+    config["test_extraction_fingerprint"] = (
+        test_validation["extraction_fingerprint"]
+        if test_validation is not None
+        else None
+    )
+    config["train_graph_inventory_fingerprint"] = (
+        train_validation["graph_inventory_fingerprint"]
+        if train_validation is not None
+        else None
+    )
+    config["test_graph_inventory_fingerprint"] = (
+        test_validation["graph_inventory_fingerprint"]
+        if test_validation is not None
+        else None
+    )
+    run_id = _stable_fingerprint(config)
+    config["run_id"] = run_id
+    checkpoint_path = args.output_dir / "model.pt"
+    _atomic_torch_save(
+        checkpoint_path,
         {
             "model_state": model.state_dict(),
             "reference_center": reference.center.detach().cpu(),
@@ -794,31 +1052,48 @@ def main() -> None:
             "config": config,
             "history": history,
         },
-        args.output_dir / "model.pt",
     )
-    (args.output_dir / "config.json").write_text(
-        json.dumps(config, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    checkpoint_sha256 = _sha256_file(checkpoint_path)
+    config["checkpoint_sha256"] = checkpoint_sha256
+    _atomic_text_write(
+        args.output_dir / "config.json",
+        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
     )
 
     if args.test_dir:
         test_files = sorted(args.test_dir.glob("*.pt"))
         prediction_path = args.output_dir / "predictions.jsonl"
-        with prediction_path.open("w", encoding="utf-8") as handle:
-            for path in test_files:
-                graph = load_graph(path, normalization)
-                prediction = build_prediction(
-                    adapter,
-                    graph,
-                    reference,
-                    sample_name=path.name,
-                    node_threshold=node_threshold,
-                    response_threshold=response_threshold,
-                    response_mode=args.response_mode,
-                    top_k=args.top_k,
-                    min_segment_length=args.min_segment_length,
-                )
-                handle.write(json.dumps(prediction, ensure_ascii=False) + "\n")
+        temporary_prediction_path = prediction_path.with_name(
+            f".{prediction_path.name}.{os.getpid()}.tmp"
+        )
+        try:
+            with temporary_prediction_path.open("w", encoding="utf-8") as handle:
+                for path in test_files:
+                    graph = load_graph(path, normalization)
+                    prediction = build_prediction(
+                        adapter,
+                        graph,
+                        reference,
+                        sample_name=path.name,
+                        node_threshold=node_threshold,
+                        response_threshold=response_threshold,
+                        response_mode=args.response_mode,
+                        top_k=args.top_k,
+                        min_segment_length=args.min_segment_length,
+                        extraction_fingerprint=(
+                            test_validation["extraction_fingerprint"]
+                            if test_validation is not None
+                            else None
+                        ),
+                        checkpoint_sha256=checkpoint_sha256,
+                        run_id=run_id,
+                    )
+                    handle.write(json.dumps(prediction, ensure_ascii=False) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_prediction_path, prediction_path)
+        finally:
+            temporary_prediction_path.unlink(missing_ok=True)
         print(f"Saved {len(test_files)} predictions to {prediction_path}")
 
     adapter.close()

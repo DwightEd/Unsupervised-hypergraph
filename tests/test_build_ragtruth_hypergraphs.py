@@ -1,19 +1,22 @@
-import argparse
 import json
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 import build_ragtruth_hypergraphs as ragtruth_builder
 from build_ragtruth_hypergraphs import (
-    attention_to_hypergraph,
-    extract_selected_layer_attention,
+    ArtifactValidationError,
+    OriginalHypergraphCollector,
+    extract_original_hypergraph,
     labels_from_offsets,
     load_ragtruth_samples,
     tokenize_ragtruth_sample,
+    validate_graph_artifact,
 )
 
 
@@ -23,7 +26,190 @@ def _write_jsonl(path, records):
             handle.write(json.dumps(record) + "\n")
 
 
-def test_ragtruth_loader_joins_sources_and_filters_generator_split_and_task(tmp_path):
+def _original_reference_graph(
+    attention,
+    *,
+    response_idx,
+    token_ids,
+    y_token,
+    tau,
+):
+    """Small literal reference for supervised-origin/processed_hypergraph.py."""
+
+    attention = attention.float()
+    num_layers, heads_per_layer, sequence_length, _ = attention.shape
+    total_heads = num_layers * heads_per_layer
+    attention_flat = attention.reshape(
+        total_heads,
+        sequence_length,
+        sequence_length,
+    )
+    diagonal = torch.arange(sequence_length)
+    node_features = attention_flat[
+        :,
+        diagonal,
+        diagonal,
+    ].transpose(0, 1)
+
+    valid_mask = torch.tril(
+        torch.ones(
+            sequence_length,
+            sequence_length,
+            dtype=torch.bool,
+        ),
+        diagonal=-1,
+    )
+    valid_mask[:response_idx, :response_idx] = False
+    prompt_mask = torch.arange(sequence_length) < response_idx
+
+    incidence_nodes = []
+    incidence_edges = []
+    edge_attributes = []
+    edge_marks = []
+    member_counts = []
+
+    for global_head in range(total_heads):
+        head_attention = attention_flat[global_head]
+        masked_attention = head_attention * valid_mask
+        for center in range(response_idx, sequence_length):
+            members = torch.nonzero(
+                masked_attention[center] > tau,
+                as_tuple=False,
+            ).flatten()
+            members = torch.unique(
+                torch.cat([members, members.new_tensor([center])]),
+                sorted=True,
+            )
+            if members.numel() < 2:
+                continue
+
+            edge_id = len(edge_attributes)
+            incidence_nodes.append(members)
+            incidence_edges.append(
+                torch.full(
+                    (members.numel(),),
+                    edge_id,
+                    dtype=torch.long,
+                )
+            )
+            values = head_attention[center, members]
+            edge_attributes.append(
+                torch.tensor(
+                    [
+                        max(0.0, min(float(values.mean()), 1.0)),
+                        max(0.0, min(float(values.max()), 1.0)),
+                        float(global_head) / max(1.0, total_heads - 1),
+                    ],
+                    dtype=torch.float32,
+                )
+            )
+            crosses_prompt = bool(prompt_mask[members].any())
+            edge_marks.append(
+                torch.tensor(
+                    [1.0, 0.0] if crosses_prompt else [0.0, 1.0],
+                    dtype=torch.float32,
+                )
+            )
+            member_counts.append(members.numel())
+
+    if incidence_nodes:
+        incidence = torch.stack(
+            [
+                torch.cat(incidence_nodes),
+                torch.cat(incidence_edges),
+            ]
+        )
+        edge_attr = torch.stack(edge_attributes)
+        edge_mark = torch.stack(edge_marks)
+    else:
+        incidence = torch.zeros((2, 0), dtype=torch.long)
+        edge_attr = torch.zeros((0, 3), dtype=torch.float32)
+        edge_mark = torch.zeros((0, 2), dtype=torch.float32)
+
+    return {
+        "response_idx": response_idx,
+        "token_ids": token_ids.to(torch.long),
+        "x": node_features,
+        "he_incidence_index": incidence,
+        "he_attr": edge_attr,
+        "he_mark": edge_mark,
+        "he_member_counts": torch.tensor(
+            member_counts,
+            dtype=torch.float32,
+        ),
+        "y_token": y_token.to(torch.float32),
+        "num_attention_layers": num_layers,
+        "num_attention_heads": heads_per_layer,
+        "num_flattened_attention_heads": total_heads,
+    }
+
+
+def _small_all_layer_attention():
+    num_layers = 2
+    heads_per_layer = 2
+    sequence_length = 5
+    tau = 0.2
+    attention = torch.zeros(
+        num_layers,
+        heads_per_layer,
+        sequence_length,
+        sequence_length,
+        dtype=torch.float32,
+    )
+    diagonal = torch.arange(sequence_length)
+    for layer_index in range(num_layers):
+        for local_head in range(heads_per_layer):
+            global_head = layer_index * heads_per_layer + local_head
+            attention[layer_index, local_head, diagonal, diagonal] = (
+                0.01 * (global_head + 1)
+                + torch.arange(sequence_length) * 0.001
+            )
+            attention[layer_index, local_head, 2, 0] = 0.31 + 0.01 * global_head
+            attention[layer_index, local_head, 2, 1] = tau
+            attention[layer_index, local_head, 3, 1] = 0.41
+            attention[layer_index, local_head, 3, 2] = 0.25
+            attention[layer_index, local_head, 4, 2] = 0.35
+    return attention, tau
+
+
+def _valid_graph_artifact():
+    return {
+        "response_idx": 2,
+        "response_id": "r1",
+        "source_id": "s1",
+        "split": "test",
+        "task_type": "QA",
+        "generator_model": "llama-2-7b-chat",
+        "quality": "good",
+        "response_label": 1.0,
+        "token_ids": torch.tensor([10, 11, 12, 13]),
+        "x": torch.ones(4, 4),
+        "he_incidence_index": torch.tensor([[0, 2], [0, 0]]),
+        "he_attr": torch.tensor([[0.5, 0.7, 0.0]]),
+        "he_mark": torch.tensor([[1.0, 0.0]]),
+        "he_member_counts": torch.tensor([2.0]),
+        "y_token": torch.tensor([0.0, 0.0, 1.0, 0.0]),
+        "extraction_fingerprint": "expected-fingerprint",
+        "builder_schema": ragtruth_builder.BUILDER_SCHEMA,
+        "input_policy": ragtruth_builder.INPUT_POLICY,
+        "construction_policy": ragtruth_builder.CONSTRUCTION_POLICY,
+        "quality_policy": ragtruth_builder.QUALITY_POLICY,
+        "label_policy": ragtruth_builder.LABEL_POLICY,
+        "was_truncated": False,
+        "input_length": 4,
+        "original_input_length": 4,
+        "prompt_token_count": 2,
+        "response_token_count": 2,
+        "tau": 0.01,
+        "num_attention_layers": 2,
+        "num_attention_heads": 2,
+        "num_flattened_attention_heads": 4,
+    }
+
+
+def test_ragtruth_loader_joins_sources_and_filters_quality_model_split_and_task(
+    tmp_path,
+):
     _write_jsonl(
         tmp_path / "source_info.jsonl",
         [
@@ -39,30 +225,51 @@ def test_ragtruth_loader_joins_sources_and_filters_generator_split_and_task(tmp_
                 "source_id": "s1",
                 "model": "Llama-2-7B-chat",
                 "split": "train",
+                "quality": "good",
                 "response": "answer",
                 "labels": [],
             },
             {
-                "id": "r2",
+                "id": "bad-quality",
+                "source_id": "s1",
+                "model": "llama-2-7b-chat",
+                "split": "train",
+                "quality": "bad",
+                "response": "bad answer",
+                "labels": [],
+            },
+            {
+                "id": "missing-quality",
+                "source_id": "s1",
+                "model": "llama-2-7b-chat",
+                "split": "train",
+                "response": "unrated answer",
+                "labels": [],
+            },
+            {
+                "id": "wrong-model",
                 "source_id": "s1",
                 "model": "gpt-4-0613",
                 "split": "train",
+                "quality": "good",
                 "response": "other model",
                 "labels": [],
             },
             {
-                "id": "r3",
+                "id": "wrong-split",
                 "source_id": "s1",
                 "model": "llama-2-7b-chat",
                 "split": "test",
+                "quality": "good",
                 "response": "test answer",
                 "labels": [],
             },
             {
-                "id": "r4",
+                "id": "wrong-task",
                 "source_id": "s2",
                 "model": "llama-2-7b-chat",
                 "split": "train",
+                "quality": "good",
                 "response": "summary",
                 "labels": [],
             },
@@ -77,49 +284,68 @@ def test_ragtruth_loader_joins_sources_and_filters_generator_split_and_task(tmp_
     )
 
     assert [sample["id"] for sample in samples] == ["r1"]
+    assert samples[0]["quality"] == "good"
     assert samples[0]["prompt"] == "question"
     assert samples[0]["task_type"] == "QA"
 
 
-def test_character_spans_are_mapped_to_overlapping_response_tokens():
-    offsets = [(0, 3), (3, 4), (4, 9), (9, 9)]
+def test_implicit_true_spans_are_included_in_token_labels():
+    offsets = [(0, 2), (2, 4), (4, 6), (6, 6)]
     annotations = [
-        {"start": 2, "end": 5, "implicit_true": False},
-        {"start": 6, "end": 8, "implicit_true": True},
+        {"start": 0, "end": 2, "implicit_true": False},
+        {"start": 4, "end": 6, "implicit_true": True},
     ]
 
     labels = labels_from_offsets(offsets, annotations)
 
-    assert labels.tolist() == [1.0, 1.0, 1.0, 0.0]
+    assert labels.tolist() == [1.0, 0.0, 1.0, 0.0]
 
 
-def test_tokenization_preserves_the_entire_prompt_and_response():
+def test_tokenization_renders_and_tokenizes_the_complete_input_without_truncation():
     class FakeTokenizer:
         def apply_chat_template(self, messages, **kwargs):
-            assert messages == [{"role": "user", "content": "unchanged prompt"}]
-            assert kwargs["add_generation_prompt"] is True
-            return [1, 2, 3, 4, 5, 6]
+            assert messages == [
+                {
+                    "role": "system",
+                    "content": ragtruth_builder.ORIGINAL_SYSTEM_PROMPT,
+                },
+                {"role": "user", "content": "unchanged prompt"},
+            ]
+            assert kwargs == {
+                "tokenize": False,
+                "add_generation_prompt": True,
+            }
+            return "<p/>"
 
         def __call__(self, text, **kwargs):
-            assert text == "answer"
+            assert text == "<p/>abcdef"
             assert kwargs["add_special_tokens"] is False
+            assert kwargs["return_offsets_mapping"] is True
+            assert "truncation" not in kwargs
+            assert "max_length" not in kwargs
             return {
-                "input_ids": [7, 8, 9],
-                "offset_mapping": [(0, 2), (2, 4), (4, 6)],
+                "input_ids": [1, 2, 7, 8, 9],
+                "offset_mapping": [
+                    (0, 2),
+                    (2, 4),
+                    (4, 6),
+                    (6, 8),
+                    (8, 10),
+                ],
             }
 
     input_ids, response_idx, labels = tokenize_ragtruth_sample(
         FakeTokenizer(),
         {
             "prompt": "unchanged prompt",
-            "response": "answer",
+            "response": "abcdef",
             "labels": [{"start": 2, "end": 4}],
         },
     )
 
-    assert input_ids.tolist() == [1, 2, 3, 4, 5, 6, 7, 8, 9]
-    assert response_idx == 6
-    assert labels.tolist() == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    assert input_ids.tolist() == [1, 2, 7, 8, 9]
+    assert response_idx == 2
+    assert labels.tolist() == [0.0, 0.0, 0.0, 1.0, 0.0]
 
 
 def test_full_input_beyond_model_context_is_rejected_instead_of_truncated():
@@ -133,137 +359,156 @@ def test_full_input_beyond_model_context_is_rejected_instead_of_truncated():
         ragtruth_builder.validate_context_length(FakeModel(), 9)
 
 
-def test_attention_is_compacted_into_response_centered_hyperedges():
-    attention = torch.zeros(2, 4, 4)
-    attention[:, 2, 0] = 0.7
-    attention[:, 2, 1] = 0.2
-    attention[:, 3, 2] = 0.8
-    attention[:, 3, 1] = 0.1
-    attention[:, torch.arange(4), torch.arange(4)] = 0.1
-
-    graph = attention_to_hypergraph(
+def test_streaming_all_layer_collector_exactly_matches_original_construction():
+    attention, tau = _small_all_layer_attention()
+    token_ids = torch.tensor([10, 11, 12, 13, 14])
+    y_token = torch.tensor([0.0, 0.0, 1.0, 0.0, 1.0])
+    expected = _original_reference_graph(
         attention,
         response_idx=2,
-        token_ids=torch.tensor([10, 11, 12, 13]),
-        y_token=torch.tensor([0.0, 0.0, 1.0, 0.0]),
-        tau=0.05,
-        top_k=2,
+        token_ids=token_ids,
+        y_token=y_token,
+        tau=tau,
+    )
+    collector = OriginalHypergraphCollector(
+        response_idx=2,
+        token_ids=token_ids,
+        y_token=y_token,
+        num_layers=attention.size(0),
+        heads_per_layer=attention.size(1),
+        tau=tau,
     )
 
-    assert graph["x"].shape == (4, 2)
-    assert graph["he_attr"].shape == (2, 3)
-    assert graph["he_member_counts"].tolist() == [3.0, 3.0]
-    assert graph["he_mark"].tolist() == [[1.0, 0.0], [1.0, 0.0]]
-    assert graph["he_incidence_index"].shape == (2, 6)
-    assert graph["y_token"].tolist() == [0.0, 0.0, 1.0, 0.0]
+    for layer_index in range(attention.size(0)):
+        collector.consume_layer(
+            layer_index,
+            attention[layer_index].unsqueeze(0),
+        )
+    actual = collector.finalize()
+
+    tensor_keys = (
+        "token_ids",
+        "x",
+        "he_incidence_index",
+        "he_attr",
+        "he_mark",
+        "he_member_counts",
+        "y_token",
+    )
+    for key in tensor_keys:
+        assert torch.equal(actual[key], expected[key]), key
+    assert actual["x"].shape == (
+        attention.size(2),
+        attention.size(0) * attention.size(1),
+    )
+    assert actual["response_idx"] == expected["response_idx"]
+    assert actual["num_attention_layers"] == expected["num_attention_layers"]
+    assert actual["num_attention_heads"] == expected["num_attention_heads"]
+    assert (
+        actual["num_flattened_attention_heads"]
+        == expected["num_flattened_attention_heads"]
+    )
 
 
-def test_attention_is_captured_when_new_decoder_api_discards_attention_output():
+def test_full_forward_hooks_consume_all_attentions_and_are_removed():
+    all_attention, tau = _small_all_layer_attention()
+
     class FakeSelfAttention(torch.nn.Module):
-        def __init__(self, value):
+        def __init__(self, attention):
             super().__init__()
-            self.value = value
-            self.attention_flags = []
+            self.attention = attention
+            self.output_attention_flags = []
 
         def forward(self, hidden_states, output_attentions=False, **kwargs):
             del kwargs
-            self.attention_flags.append(output_attentions)
-            length = hidden_states.size(1)
-            attention = (
-                torch.full((1, 2, length, length), self.value)
+            self.output_attention_flags.append(output_attentions)
+            weights = (
+                self.attention.unsqueeze(0)
                 if output_attentions
                 else None
             )
-            return hidden_states, attention
+            return hidden_states, weights, None
 
     class FakeLayer(torch.nn.Module):
-        def __init__(self, value):
+        def __init__(self, attention):
             super().__init__()
-            self.self_attn = FakeSelfAttention(value)
+            self.self_attn = FakeSelfAttention(attention)
 
         def forward(self, hidden_states, output_attentions=False, **kwargs):
-            del kwargs
-            hidden_states, _ = self.self_attn(
+            hidden_states, weights, _ = self.self_attn(
                 hidden_states,
                 output_attentions=output_attentions,
+                **kwargs,
             )
-            return hidden_states
+            output = (hidden_states,)
+            if output_attentions:
+                output += (weights,)
+            return output
 
     class FakeBackbone(torch.nn.Module):
-        def __init__(self):
+        def __init__(self, attention):
             super().__init__()
             self.layers = torch.nn.ModuleList(
-                [FakeLayer(1.0), FakeLayer(2.0), FakeLayer(3.0)]
+                [FakeLayer(layer_attention) for layer_attention in attention]
             )
-
-    class FakeModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.model = FakeBackbone()
+            self.returned_attentions = None
 
         def forward(
             self,
             input_ids,
             attention_mask,
-            output_attentions=False,
-            use_cache=False,
+            output_attentions,
+            use_cache,
+            return_dict,
         ):
-            del attention_mask, use_cache
-            hidden = input_ids.float()
-            for layer in self.model.layers:
-                hidden = layer(
-                    hidden,
+            del attention_mask, use_cache, return_dict
+            hidden_states = input_ids.float().unsqueeze(-1)
+            returned_attentions = []
+            for layer in self.layers:
+                layer_output = layer(
+                    hidden_states,
                     output_attentions=output_attentions,
                 )
-            return hidden
+                hidden_states = layer_output[0]
+                if output_attentions:
+                    returned_attentions.append(layer_output[1])
+            self.returned_attentions = tuple(returned_attentions)
+            return SimpleNamespace(
+                last_hidden_state=hidden_states,
+                attentions=self.returned_attentions,
+            )
 
-    model = FakeModel()
-    input_ids = torch.tensor([[1, 2, 3]])
+    class FakeConfig:
+        num_hidden_layers = 2
+        num_attention_heads = 2
+        _attn_implementation = "eager"
 
-    attention = extract_selected_layer_attention(
+    class FakeModel(torch.nn.Module):
+        def __init__(self, attention):
+            super().__init__()
+            self.config = FakeConfig()
+            self.model = FakeBackbone(attention)
+
+    model = FakeModel(all_attention)
+    token_ids = torch.tensor([10, 11, 12, 13, 14])
+    graph = extract_original_hypergraph(
         model,
-        input_ids=input_ids,
-        attention_mask=torch.ones_like(input_ids),
-        attention_layer=1,
+        input_ids=token_ids.unsqueeze(0),
+        attention_mask=torch.ones(1, token_ids.numel(), dtype=torch.long),
+        response_idx=2,
+        token_ids=token_ids,
+        y_token=torch.zeros(token_ids.numel()),
+        tau=tau,
     )
 
-    assert attention.shape == (2, 3, 3)
-    assert torch.all(attention == 2.0)
-    assert model.model.layers[0].self_attn.attention_flags == [False]
-    assert model.model.layers[1].self_attn.attention_flags == [True]
-    assert model.model.layers[2].self_attn.attention_flags == [False]
+    assert graph["x"].shape == (token_ids.numel(), 4)
+    assert model.model.returned_attentions == (None, None)
+    for layer in model.model.layers:
+        assert layer.self_attn.output_attention_flags == [True]
+        assert not layer.self_attn._forward_hooks
 
 
-def test_tokenization_keeps_response_offsets_aligned_with_ragtruth_labels():
-    class FakeTokenizer:
-        def apply_chat_template(self, messages, **kwargs):
-            assert messages[-1] == {"role": "user", "content": "prompt"}
-            assert kwargs["add_generation_prompt"] is True
-            return [1, 2, 3]
-
-        def __call__(self, text, **kwargs):
-            assert text == "abcd"
-            assert kwargs["return_offsets_mapping"] is True
-            return {
-                "input_ids": [4, 5],
-                "offset_mapping": [(0, 2), (2, 4)],
-            }
-
-    input_ids, response_idx, labels = tokenize_ragtruth_sample(
-        FakeTokenizer(),
-        {
-            "prompt": "prompt",
-            "response": "abcd",
-            "labels": [{"start": 2, "end": 4}],
-        },
-    )
-
-    assert input_ids.tolist() == [1, 2, 3, 4, 5]
-    assert response_idx == 3
-    assert labels.tolist() == [0.0, 0.0, 0.0, 0.0, 1.0]
-
-
-def test_original_attention_entrypoint_exposes_the_ragtruth_cli():
+def test_original_attention_entrypoint_exposes_only_full_extraction_cli():
     project_dir = Path(__file__).resolve().parents[1]
 
     result = subprocess.run(
@@ -278,99 +523,129 @@ def test_original_attention_entrypoint_exposes_the_ragtruth_cli():
     assert "--dataset-dir" in result.stdout
     assert "--model-path" in result.stdout
     assert "--attn-implementation" in result.stdout
+    assert "--tau" in result.stdout
+    assert "--resume-existing" in result.stdout
+    assert "--attention-layer" not in result.stdout
+    assert "--top-k" not in result.stdout
     assert "--max-length" not in result.stdout
-    assert "--system-prompt" not in result.stdout
 
 
-def test_missing_selected_layer_attention_stops_on_the_first_sample(
+def test_fresh_extraction_refuses_existing_graph_before_loading_observer(
     tmp_path,
     monkeypatch,
 ):
-    _write_jsonl(
-        tmp_path / "source_info.jsonl",
-        [{"source_id": "s1", "task_type": "QA", "prompt": "question"}],
-    )
-    _write_jsonl(
-        tmp_path / "response.jsonl",
-        [
-            {
-                "id": response_id,
-                "source_id": "s1",
-                "model": "Llama-2-7B-chat",
-                "split": "train",
-                "response": "answer",
-                "labels": [],
-            }
-            for response_id in ("r1", "r2")
-        ],
-    )
+    dataset_dir = tmp_path / "dataset"
+    model_path = tmp_path / "model"
+    output_dir = tmp_path / "graphs"
+    dataset_dir.mkdir()
+    model_path.mkdir()
+    output_dir.mkdir()
+    (dataset_dir / "source_info.jsonl").write_text("", encoding="utf-8")
+    (dataset_dir / "response.jsonl").write_text("", encoding="utf-8")
+    (output_dir / "old.pt").write_bytes(b"old-cache")
 
-    class NoAttentionModule(torch.nn.Module):
-        def forward(self, hidden_states, **kwargs):
-            del kwargs
-            return hidden_states, None
-
-    class NoAttentionLayer(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.self_attn = NoAttentionModule()
-
-        def forward(self, hidden_states, **kwargs):
-            hidden_states, _ = self.self_attn(hidden_states, **kwargs)
-            return hidden_states
-
-    class FakeBackbone(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.layers = torch.nn.ModuleList([NoAttentionLayer()])
-
-    class NoAttentionModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.model = FakeBackbone()
-            self.call_count = 0
-
-        def forward(self, input_ids, **kwargs):
-            del kwargs
-            self.call_count += 1
-            return self.model.layers[0](input_ids.float())
-
-    class FakeTokenizer:
-        def apply_chat_template(self, messages, **kwargs):
-            del messages, kwargs
-            return [1, 2]
-
-        def __call__(self, text, **kwargs):
-            del text, kwargs
-            return {"input_ids": [3], "offset_mapping": [(0, 6)]}
-
-    model = NoAttentionModel()
-    args = argparse.Namespace(
-        dataset_dir=tmp_path,
-        model_path=tmp_path / "model",
-        output_dir=tmp_path / "graphs",
+    args = SimpleNamespace(
+        dataset_dir=dataset_dir,
+        model_path=model_path,
+        output_dir=output_dir,
         split="train",
         generator_model="llama-2-7b-chat",
         task_type="all",
-        attention_layer=0,
-        tau=0.05,
-        top_k=4,
+        tau=0.01,
         device="cpu",
-        attn_implementation="sdpa",
+        attn_implementation="eager",
         dtype="float32",
-        start_index=0,
-        max_samples=None,
-        overwrite=False,
-        fail_fast=False,
+        resume_existing=False,
     )
     monkeypatch.setattr(ragtruth_builder, "_parse_args", lambda: args)
     monkeypatch.setattr(
         ragtruth_builder,
+        "load_ragtruth_samples",
+        lambda *unused_args, **unused_kwargs: [
+            {
+                "id": "r1",
+                "source_id": "s1",
+                "model": "llama-2-7b-chat",
+                "split": "train",
+                "task_type": "QA",
+                "quality": "good",
+                "prompt": "question",
+                "response": "answer",
+                "labels": [],
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        ragtruth_builder,
         "_load_observer",
-        lambda *unused: (model, FakeTokenizer()),
+        lambda *unused_args, **unused_kwargs: pytest.fail(
+            "observer must not load when a fresh directory contains old graphs"
+        ),
     )
 
-    with pytest.raises(RuntimeError, match="selected layer did not return attention"):
+    with pytest.raises(RuntimeError, match="fresh extraction.*1 \\.pt"):
         ragtruth_builder.main()
 
-    assert model.call_count == 1
+
+def test_valid_graph_artifact_accepts_all_layer_head_feature_shape():
+    graph = _valid_graph_artifact()
+
+    validate_graph_artifact(
+        graph,
+        expected_fingerprint="expected-fingerprint",
+        expected_response_id="r1",
+        expected_layers=2,
+        expected_heads=2,
+        expected_token_ids=torch.tensor([10, 11, 12, 13]),
+        expected_response_idx=2,
+        expected_source_id="s1",
+        expected_split="test",
+        expected_task_type="QA",
+        expected_generator_model="Llama-2-7B-chat",
+        expected_tau=0.01,
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        (
+            lambda graph: graph.__setitem__("x", torch.zeros(4, 4)),
+            "empty/non-finite",
+        ),
+        (
+            lambda graph: graph.__setitem__("was_truncated", True),
+            "no-truncation",
+        ),
+        (
+            lambda graph: graph.__setitem__(
+                "extraction_fingerprint",
+                "wrong-fingerprint",
+            ),
+            "fingerprint mismatch",
+        ),
+        (
+            lambda graph: graph.__setitem__("tau", 0.0),
+            "tau must be finite and positive",
+        ),
+        (
+            lambda graph: graph.__setitem__("response_token_count", 1),
+            "response_token_count",
+        ),
+    ],
+)
+def test_graph_artifact_validation_rejects_zero_truncation_and_wrong_fingerprint(
+    mutation,
+    message,
+):
+    graph = deepcopy(_valid_graph_artifact())
+    mutation(graph)
+
+    with pytest.raises(ArtifactValidationError, match=message):
+        validate_graph_artifact(
+            graph,
+            expected_fingerprint="expected-fingerprint",
+            expected_response_id="r1",
+            expected_layers=2,
+            expected_heads=2,
+        )

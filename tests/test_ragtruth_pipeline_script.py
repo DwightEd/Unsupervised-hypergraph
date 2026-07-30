@@ -5,11 +5,12 @@ def test_pipeline_builds_train_and_test_graphs_before_training_detector():
     project_dir = Path(__file__).resolve().parents[1]
     script = (project_dir / "run_ragtruth_train_test.sh").read_text(encoding="utf-8")
 
-    train_graphs = script.index("--split train")
-    test_graphs = script.index("--split test")
+    train_graphs = script.index("build_and_validate_split train")
+    test_graphs = script.index("build_and_validate_split test")
     detector_training = script.index("train_unsupervised_hypergraph.py")
 
     assert train_graphs < test_graphs < detector_training
+    assert "validate_ragtruth_hypergraphs.py" in script
     assert "--generator-model llama-2-7b-chat" in script
     assert "--task-type all" in script
     assert "/data/RAGTruth/dataset" in script
@@ -19,8 +20,11 @@ def test_pipeline_builds_train_and_test_graphs_before_training_detector():
     assert "MAX_LENGTH" not in script
     assert "--max-length" not in script
     assert "--system-prompt" not in script
-    assert script.count("--fail-fast") == 2
+    assert "--fail-fast" not in script
     assert "full_context" in script
+    assert "all layers, all heads, full context, no truncation" in script
+    assert "--attention-layer" not in script
+    assert "--top-k \"$HYPEREDGE_TOP_K\"" not in script
     assert "--contamination 0.10" in script
     assert "--incidence-swap-ratio 0.25" in script
     assert "--node-quantile 0.99" in script
@@ -29,17 +33,22 @@ def test_pipeline_builds_train_and_test_graphs_before_training_detector():
     assert "--hyperedge-mask-ratio" not in script
 
 
-def test_pipeline_is_resumable_and_stops_when_a_stage_fails():
+def test_pipeline_defaults_to_fresh_artifacts_and_validated_explicit_resume():
     project_dir = Path(__file__).resolve().parents[1]
     script = (project_dir / "run_ragtruth_train_test.sh").read_text(encoding="utf-8")
 
     assert "set -euo pipefail" in script
+    assert "git status --porcelain --untracked-files=normal" in script
     assert "--overwrite" not in script
     assert 'CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"' in script
     assert "--attn-implementation eager" in script
     assert "--attn-implementation sdpa" not in script
-    assert 'ATTENTION_LAYER="${ATTENTION_LAYER:-14}"' in script
-    assert "layer14" in script
+    assert 'RESUME_EXTRACTION="${RESUME_EXTRACTION:-0}"' in script
+    assert "resume_args+=(--resume-existing)" in script
+    assert "Fresh extraction refused" in script
+    assert "Do not reuse the old 450-file cache" in script
+    assert 'GIT_REV="$(git rev-parse --short=12 HEAD)"' in script
+    assert "layer14" not in script
     assert "layer24" not in script
 
 

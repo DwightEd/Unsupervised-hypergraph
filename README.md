@@ -15,6 +15,12 @@ original HyperCHARM model implementation**.
 `HyperCHARMEmbeddingAdapter` only observes the final message-passing output
 through a read-only PyTorch forward hook. It does not define another encoder.
 
+The formal RAGTruth builder also preserves the original construction rule:
+all decoder layers and all attention heads are flattened in layer-major order,
+then each head independently creates response-centered hyperedges from
+`attention > tau`. It does not select one layer, average heads, apply top-k, or
+truncate the prompt/response.
+
 ## What changed
 
 The supervised response-token BCE and label-selected checkpoint are replaced
@@ -71,8 +77,8 @@ inherits its `MessagePassing` base.
 
 ## Train and predict
 
-The trainer accepts hypergraphs produced by the original project as long as
-the six label-free fields above are present:
+The formal RAGTruth run first requires a complete `manifest.json` and a passing
+`validation_report.json` in both graph directories:
 
 ```bash
 python train_unsupervised_hypergraph.py \
@@ -88,6 +94,10 @@ python train_unsupervised_hypergraph.py \
   --incidence-swap-ratio 0.25 \
   --response-mode topk_mean
 ```
+
+For synthetic unit tests or legacy graphs without provenance metadata,
+`--allow-unvalidated-artifacts` is available as an explicit bypass. It is not
+used by the formal RAGTruth pipeline.
 
 Important defaults:
 
@@ -114,7 +124,14 @@ Outputs:
   AUPR, and thresholded metrics;
 - `evaluation_report.txt`: compact overall and per-task AUROC/AUPR report.
 
-For raw RAGTruth attention extraction and the optional post-hoc label
-evaluation, see [REMOTE_RUN_RAGTRUTH.md](REMOTE_RUN_RAGTRUTH.md). For the exact
+Formal evaluation also reloads `model.pt`, reconstructs the imported original
+HyperCHARM, and replays all held-out scores before accepting the metrics.
+Metrics use the replayed scores rather than the serialized prediction values.
+The one-command example is a single observer/generator/seed experiment;
+broader claims require additional generators and seeds.
+
+For the single-command raw RAGTruth extraction, validation, training, and
+post-hoc AUROC/AUPR evaluation, see
+[REMOTE_RUN_RAGTRUTH.md](REMOTE_RUN_RAGTRUTH.md). For the exact
 loss and score definitions, see
 [UNSUPERVISED_HYPERGRAPH.md](UNSUPERVISED_HYPERGRAPH.md).

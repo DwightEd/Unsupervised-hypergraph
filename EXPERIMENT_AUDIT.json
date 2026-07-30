@@ -1,0 +1,72 @@
+{
+  "audit_skill": "experiment-audit",
+  "verdict": "WARN",
+  "reason_code": "remote_results_absent_single_seed_scope",
+  "summary": "The formal code path passes integrity review, but no remote metric artifact exists and the planned scope is one observer, generator, and seed.",
+  "audited_input_hashes": {
+    "build_ragtruth_hypergraphs.py": "sha256:f72485837c41b444dda466fb353b7b8ad80710e2e3ada20eb810867bc7838108",
+    "validate_ragtruth_hypergraphs.py": "sha256:8de4ec3ec3ce223880cd6ce8efdddf94c817b20f14a5ceca4ce1cc51ae8f2344",
+    "train_unsupervised_hypergraph.py": "sha256:1f475e230cf59dc9a4c94af3410165d8e3a78b7ed08560cb0c6cb8007730073b",
+    "unsupervised_hypergraph.py": "sha256:23ef179dddc347e5c14982093f19dfc64c6c62e4b98a031a8b012833a908fae6",
+    "train_hypergraph.py": "sha256:207a109cb9a9b8f897bc518143d0f75ac1b1d67f57657af1611b64af144e36d7",
+    "evaluate_unsupervised_predictions.py": "sha256:d2413304710f6f7745995bc1d0a2299b1ff1cfa5ef607f7324c6b5250b8602f9",
+    "run_ragtruth_train_test.sh": "sha256:37928aae3ed905d1c5679aabedc7071d4a580becc19fd64d1c72aff2899f718a",
+    "REMOTE_RUN_RAGTRUTH.md": "sha256:3b1d5b265acf3a582d730b936e30c8064177b66ff8a3f8ccf9f106f311640bb3"
+  },
+  "trace_path": ".aris/traces/experiment-audit/2026-07-31_run02/",
+  "agent_id": "/root/fresh_final_integrity_audit",
+  "verdict_id": "/root/fresh_final_integrity_audit",
+  "executor_model": "codex-gpt-5",
+  "executor_family": "openai",
+  "reviewer_model": "gpt-5.6-sol",
+  "reviewer_family": "openai",
+  "reviewer_reasoning": "ultra",
+  "review_independence": "same-family",
+  "acceptance_status": "provisional",
+  "generated_at": "2026-07-30T19:34:45Z",
+  "date": "2026-07-31",
+  "auditor": "gpt-5.6-sol-ultra",
+  "overall_verdict": "warn",
+  "integrity_status": "warn",
+  "checks": {
+    "gt_provenance": {
+      "status": "pass",
+      "details": "Released RAGTruth spans are loaded from raw dataset files; no model-generated ground truth is used."
+    },
+    "score_normalization": {
+      "status": "pass",
+      "details": "Fit-only feature normalization and robust one-class distances are used; formal metrics consume checkpoint-replayed scores."
+    },
+    "result_existence": {
+      "status": "warn",
+      "details": "The output path is reachable, but no completed remote result artifact exists yet."
+    },
+    "dead_code": {
+      "status": "pass",
+      "details": "Response/token AUROC and AUPR functions are called by the shell pipeline."
+    },
+    "scope": {
+      "status": "warn",
+      "details": "One observer, one generator, and one seed support only a narrowly scoped result."
+    },
+    "eval_type": "real_gt"
+  },
+  "claims": [
+    {
+      "id": "C1",
+      "impact": "supported"
+    },
+    {
+      "id": "C2",
+      "impact": "supported_with_remote_execution_caveat"
+    },
+    {
+      "id": "C3",
+      "impact": "unsupported_until_remote_results_exist"
+    },
+    {
+      "id": "C4",
+      "impact": "unsupported"
+    }
+  ]
+}

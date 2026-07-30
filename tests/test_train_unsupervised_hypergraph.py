@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 import torch
 from torch import nn
 
@@ -10,6 +11,7 @@ from train_unsupervised_hypergraph import (
     fit_normalization_stats,
     load_graph,
     normalize_graph,
+    require_compatible_extraction_manifests,
     split_files,
 )
 from unsupervised_hypergraph import HyperCHARMEmbeddingAdapter
@@ -117,6 +119,31 @@ def test_three_way_split_is_deterministic_and_label_free():
     assert not (set(fit) & set(validation))
     assert not (set(fit) & set(calibration))
     assert not (set(validation) & set(calibration))
+
+
+def test_train_test_extraction_specs_must_match_except_for_split():
+    shared = {
+        "builder_schema": "schema",
+        "model_files_sha256": {"model.safetensors": "a" * 64},
+        "dataset_files_sha256": {"response.jsonl": "b" * 64},
+        "tau": 0.01,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+    }
+    train_manifest = {"extraction_spec": {**shared, "split": "train"}}
+    test_manifest = {"extraction_spec": {**shared, "split": "test"}}
+
+    require_compatible_extraction_manifests(
+        train_manifest,
+        test_manifest,
+    )
+
+    test_manifest["extraction_spec"]["tau"] = 0.05
+    with pytest.raises(RuntimeError, match="tau"):
+        require_compatible_extraction_manifests(
+            train_manifest,
+            test_manifest,
+        )
 
 
 def test_prediction_keeps_response_decision_separate_from_token_decisions(tmp_path):
