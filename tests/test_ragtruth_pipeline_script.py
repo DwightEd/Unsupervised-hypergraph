@@ -1,0 +1,27 @@
+from pathlib import Path
+
+
+def test_pipeline_builds_train_and_test_graphs_before_training_detector():
+    project_dir = Path(__file__).resolve().parents[1]
+    script = (project_dir / "run_ragtruth_train_test.sh").read_text(encoding="utf-8")
+
+    train_graphs = script.index("--split train")
+    test_graphs = script.index("--split test")
+    detector_training = script.index("train_unsupervised_hypergraph.py")
+
+    assert train_graphs < test_graphs < detector_training
+    assert "--generator-model llama-2-7b-chat" in script
+    assert "--task-type all" in script
+    assert "/data/RAGTruth/dataset" in script
+    assert "/models/Meta-Llama-3.1-8B-Instruct" in script
+    assert "--max-samples" not in script
+    assert "/smoke" not in script
+
+
+def test_pipeline_is_resumable_and_stops_when_a_stage_fails():
+    project_dir = Path(__file__).resolve().parents[1]
+    script = (project_dir / "run_ragtruth_train_test.sh").read_text(encoding="utf-8")
+
+    assert "set -euo pipefail" in script
+    assert "--overwrite" not in script
+    assert 'CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"' in script
