@@ -269,17 +269,9 @@ def build_original_hypercharm(
     dropout: float,
     residual_mp: bool,
 ) -> nn.Module:
-    """Instantiate the untouched model class from the supervised project."""
+    """Instantiate the original HyperCHARM computation with a torch-native base."""
 
-    try:
-        from train_hypergraph import HyperCHARM
-    except ModuleNotFoundError as error:
-        if error.name == "torch_geometric":
-            raise RuntimeError(
-                "the original HyperCHARM requires torch-geometric; install "
-                "requirements-ragtruth.txt in the active PyTorch environment"
-            ) from error
-        raise
+    from train_hypergraph import HyperCHARM
 
     hyperparameters = {
         "hidden_dim": hidden_dim,
@@ -657,8 +649,8 @@ def estimate_unlabeled_thresholds(
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Robust one-class anomaly detection using the unchanged original "
-            "HyperCHARM message-passing model."
+            "Robust one-class anomaly detection using the original HyperCHARM "
+            "forward equations and checkpoint state schema."
         )
     )
     parser.add_argument("--train-dir", type=Path, required=True)

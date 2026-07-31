@@ -2,15 +2,10 @@
 import os
 import copy
 import random
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.data import Data, DataLoader
-from torch_geometric.nn import MessagePassing
 from torch.optim import AdamW
-from transformers import get_cosine_schedule_with_warmup
-from sklearn.metrics import roc_auc_score, average_precision_score
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -30,9 +25,9 @@ def make_mlp(in_dim, hidden_dims, out_dim, activation=nn.ReLU, dropout=0.0):
 
 
 # ----------------- HyperCharm (message passing) -----------------
-class HyperCharm(MessagePassing):
+class HyperCharm(nn.Module):
     def __init__(self, node_dim, hedge_dim, hidden_dim, residual=True):
-        super().__init__(aggr="add")
+        super().__init__()
         self.residual = residual
         self.node2edge = make_mlp(node_dim + 2, [hidden_dim], hidden_dim)
         self.edge2node = make_mlp(hedge_dim + hidden_dim, [hidden_dim], node_dim)
@@ -106,6 +101,8 @@ class HyperCHARM(nn.Module):
 
 # ----------------- convert dict -> PyG Data -----------------
 def graph_to_data(g):
+    from torch_geometric.data import Data
+
     # x = torch.tensor(g["x"], dtype=torch.float32)
     # he_index = torch.tensor(g["he_incidence_index"], dtype=torch.long)
     # he_attr = torch.tensor(g["he_attr"], dtype=torch.float32)
@@ -146,6 +143,9 @@ def graph_to_data(g):
 
 # ----------------- evaluate -----------------
 def evaluate(model, loader):
+    import numpy as np
+    from sklearn.metrics import average_precision_score, roc_auc_score
+
     model.eval()
     ys, ps = [], []
     with torch.no_grad():
@@ -190,6 +190,8 @@ def compute_pos_weight_on_response(dataset):
 
 # ----------------- train_model with Focal Loss -----------------
 def train_model(train_loader, val_loader, node_dim, hedge_dim, hp):
+    from transformers import get_cosine_schedule_with_warmup
+
     # 2) 训练里这么写：
     pos_weight_val = float(compute_pos_weight_on_response(train_loader.dataset))
     print(f"[Info] raw_pos_weight={pos_weight_val:.3f}")
@@ -258,6 +260,8 @@ def train_model(train_loader, val_loader, node_dim, hedge_dim, hp):
 
 # ----------------- grid search -----------------
 def grid_search(train_list, val_list, test_list, node_dim, hedge_dim, space):
+    from torch_geometric.data import DataLoader
+
     keys = list(space.keys())
     vals = list(space.values())
     combos = list(__import__("itertools").product(*vals))

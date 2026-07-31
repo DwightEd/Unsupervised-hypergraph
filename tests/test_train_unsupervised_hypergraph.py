@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -76,6 +78,65 @@ def _save_graphs(tmp_path: Path, count: int) -> list[Path]:
         torch.save(graph, path)
         paths.append(path)
     return paths
+
+
+def test_production_pipeline_does_not_import_torch_geometric():
+    project_dir = Path(__file__).resolve().parents[1]
+    probe = r"""
+import importlib.abc
+import sys
+
+
+class RejectTorchGeometric(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "torch_geometric" or fullname.startswith("torch_geometric."):
+            raise AssertionError(
+                f"formal production path imported forbidden dependency: {fullname}"
+            )
+        return None
+
+
+sys.meta_path.insert(0, RejectTorchGeometric())
+
+import get_response_attention
+import validate_ragtruth_hypergraphs
+import train_unsupervised_hypergraph
+import evaluate_unsupervised_predictions
+import torch
+
+model = train_unsupervised_hypergraph.build_original_hypercharm(
+    node_dim=4,
+    hyperedge_dim=3,
+    hidden_dim=8,
+    num_layers=1,
+    dropout=0.0,
+    residual_mp=True,
+)
+graph = type("Graph", (), {})()
+graph.x = torch.randn(4, 4)
+graph.he_index = torch.tensor(
+    [[0, 1, 2, 1, 2, 3], [0, 0, 0, 1, 1, 1]],
+    dtype=torch.long,
+)
+graph.he_attr = torch.randn(2, 3)
+graph.he_mark = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+graph.he_count = torch.tensor([3.0, 3.0])
+
+logits = model(graph)
+assert logits.shape == (4,)
+assert torch.isfinite(logits).all()
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=project_dir,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, (
+        f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+    )
 
 
 def test_global_normalization_stays_finite_and_removes_labels(tmp_path):

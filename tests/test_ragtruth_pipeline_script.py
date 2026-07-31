@@ -94,6 +94,17 @@ def test_pipeline_builds_train_and_test_graphs_before_training_detector():
     assert "--hyperedge-mask-ratio" not in script
 
 
+def test_formal_pipeline_does_not_require_torch_geometric():
+    project_dir = Path(__file__).resolve().parents[1]
+    script = (project_dir / "run_ragtruth_train_test.sh").read_text(encoding="utf-8")
+    requirements = (project_dir / "requirements-ragtruth.txt").read_text(
+        encoding="utf-8"
+    )
+
+    assert "torch_geometric" not in script
+    assert "torch-geometric" not in requirements
+
+
 def test_pipeline_defaults_to_fresh_artifacts_and_validated_explicit_resume():
     project_dir = Path(__file__).resolve().parents[1]
     script = (project_dir / "run_ragtruth_train_test.sh").read_text(encoding="utf-8")

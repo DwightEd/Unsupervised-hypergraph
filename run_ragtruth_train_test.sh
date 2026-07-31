@@ -101,14 +101,22 @@ printf 'Extraction mode:  all layers, all heads, full context, no truncation\n'
 import accelerate
 import sys
 import torch
-import torch_geometric
 import transformers
+from train_unsupervised_hypergraph import build_original_hypercharm
 
 print("python:", sys.executable)
 print("torch:", torch.__version__)
-print("torch-geometric:", torch_geometric.__version__)
 print("transformers:", transformers.__version__)
 print("accelerate:", accelerate.__version__)
+model = build_original_hypercharm(
+    node_dim=4,
+    hyperedge_dim=3,
+    hidden_dim=8,
+    num_layers=1,
+    dropout=0.0,
+    residual_mp=True,
+)
+print("hypercharm:", f"{type(model).__module__}.{type(model).__name__}")
 if not torch.cuda.is_available():
     raise SystemExit("CUDA is not available")
 print("gpu:", torch.cuda.get_device_name(0))

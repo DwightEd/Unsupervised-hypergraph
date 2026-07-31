@@ -1,9 +1,10 @@
 """Label-free one-class anomaly detection on the original HyperCHARM model.
 
-This module deliberately does not define a hypergraph encoder.  Instead,
+This module deliberately does not define a second hypergraph encoder.  Instead,
 ``HyperCHARMEmbeddingAdapter`` observes the output of the last message-passing
-layer in ``train_hypergraph.HyperCHARM`` with a forward hook.  The original
-model class and its forward implementation therefore remain unchanged.
+layer in ``train_hypergraph.HyperCHARM`` with a forward hook.  Its original
+node-to-hyperedge-to-node equations and parameter structure are preserved while
+the unused PyG base class is replaced by ``torch.nn.Module``.
 """
 
 from __future__ import annotations
@@ -84,7 +85,7 @@ class HypergraphAnomalyScores:
 
 
 class HyperCHARMEmbeddingAdapter(nn.Module):
-    """Expose original HyperCHARM embeddings without changing its source code.
+    """Expose HyperCHARM embeddings without changing its forward computation.
 
     The hook is read-only: it returns exactly the tensor produced by the final
     original ``HyperCharm`` layer.  The original prediction head is still

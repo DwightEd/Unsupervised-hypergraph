@@ -1,17 +1,7 @@
-import os
-
 import pytest
 import torch
 
-if os.environ.get("RUN_HYPERCHARM_INTEGRATION") != "1":
-    pytest.skip(
-        "set RUN_HYPERCHARM_INTEGRATION=1 for the optional PyG integration test",
-        allow_module_level=True,
-    )
-
-pytest.importorskip("torch_geometric")
-
-from train_hypergraph import HyperCHARM
+from train_hypergraph import HyperCharm, HyperCHARM
 from train_unsupervised_hypergraph import (
     NormalizationStats,
     build_original_hypercharm,
@@ -40,6 +30,109 @@ def _graph():
         "he_member_counts": torch.tensor([3.0, 3.0]),
         "response_idx": 2,
     }
+
+
+def test_torch_native_layer_preserves_original_forward_and_state_schema():
+    torch.manual_seed(19)
+    layer = HyperCharm(
+        node_dim=4,
+        hedge_dim=3,
+        hidden_dim=5,
+        residual=False,
+    )
+    graph = _graph()
+    x = graph["x"]
+    incidence = graph["he_incidence_index"]
+    hyperedge_attributes = graph["he_attr"]
+    hyperedge_marks = graph["he_mark"]
+    member_counts = graph["he_member_counts"]
+    node_ids, hyperedge_ids = incidence
+
+    node_to_edge = layer.node2edge(
+        torch.cat([x[node_ids], hyperedge_marks[hyperedge_ids]], dim=-1)
+    )
+    aggregated_edges = torch.zeros(2, 5)
+    aggregated_edges.index_add_(0, hyperedge_ids, node_to_edge)
+    aggregated_edges = aggregated_edges / (member_counts.unsqueeze(-1) + 1e-6)
+    incidence_messages = torch.relu(
+        layer.edge2node(
+            torch.cat(
+                [
+                    hyperedge_attributes[hyperedge_ids],
+                    aggregated_edges[hyperedge_ids],
+                ],
+                dim=-1,
+            )
+        )
+    )
+    expected = torch.zeros_like(x)
+    expected.index_add_(0, node_ids, incidence_messages)
+    node_degrees = (
+        torch.bincount(node_ids, minlength=x.size(0))
+        .float()
+        .unsqueeze(-1)
+    )
+    expected = layer.ln_out(expected / (node_degrees + 1e-6))
+
+    actual = layer(
+        x,
+        incidence,
+        hyperedge_attributes,
+        hyperedge_marks,
+        member_counts,
+    )
+
+    torch.testing.assert_close(actual, expected)
+    layer.residual = True
+    torch.testing.assert_close(
+        layer(
+            x,
+            incidence,
+            hyperedge_attributes,
+            hyperedge_marks,
+            member_counts,
+        ),
+        x + expected,
+    )
+
+    model = HyperCHARM(
+        4,
+        3,
+        {
+            "hidden_dim": 8,
+            "gnn_layers": 1,
+            "residual_mp": True,
+            "dropout": 0.25,
+        },
+    )
+    expected_shapes = {
+        "in_proj.weight": (8, 4),
+        "in_proj.bias": (8,),
+        "layers.0.node2edge.0.weight": (8, 10),
+        "layers.0.node2edge.0.bias": (8,),
+        "layers.0.node2edge.1.weight": (8,),
+        "layers.0.node2edge.1.bias": (8,),
+        "layers.0.node2edge.3.weight": (8, 8),
+        "layers.0.node2edge.3.bias": (8,),
+        "layers.0.edge2node.0.weight": (8, 11),
+        "layers.0.edge2node.0.bias": (8,),
+        "layers.0.edge2node.1.weight": (8,),
+        "layers.0.edge2node.1.bias": (8,),
+        "layers.0.edge2node.3.weight": (8, 8),
+        "layers.0.edge2node.3.bias": (8,),
+        "layers.0.ln_out.weight": (8,),
+        "layers.0.ln_out.bias": (8,),
+        "pred.0.weight": (8, 8),
+        "pred.0.bias": (8,),
+        "pred.1.weight": (8,),
+        "pred.1.bias": (8,),
+        "pred.4.weight": (1, 8),
+        "pred.4.bias": (1,),
+    }
+    assert {
+        name: tuple(value.shape)
+        for name, value in model.state_dict().items()
+    } == expected_shapes
 
 
 def test_unsupervised_path_reuses_original_model_and_only_replaces_objective():
