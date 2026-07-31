@@ -640,6 +640,51 @@ def test_sparse_attention_cache_rejects_tau_below_saved_floor():
         hypergraph_from_attention_cache(cache, tau=0.005)
 
 
+@pytest.mark.parametrize("attention_dtype", [torch.float16, torch.bfloat16])
+def test_cold_cache_preserves_float32_threshold_semantics(attention_dtype):
+    floor = 0.01
+    attention = torch.zeros(
+        1,
+        1,
+        3,
+        3,
+        dtype=attention_dtype,
+    )
+    attention[0, 0, 2, 0] = floor
+    quantized_value = attention[0, 0, 2, 0]
+    assert float(quantized_value) > floor
+
+    collector = OriginalHypergraphCollector(
+        response_idx=2,
+        token_ids=torch.tensor([1, 2, 3]),
+        y_token=torch.zeros(3),
+        num_layers=1,
+        heads_per_layer=1,
+        tau=floor,
+        cache_dtype=torch.float16,
+        cache_floor=floor,
+        build_graph=False,
+    )
+    collector.consume_layer(0, attention)
+    actual = collector.attention_cache()
+    expected = _original_reference_attention_cache(
+        attention,
+        response_idx=2,
+        floor=floor,
+        dtype=torch.float16,
+    )
+
+    assert torch.equal(
+        actual["response_row_ptr"],
+        expected["response_row_ptr"],
+    )
+    assert torch.equal(
+        actual["response_column_indices"],
+        expected["response_column_indices"],
+    )
+    assert torch.equal(actual["response_values"], expected["response_values"])
+
+
 def test_cold_attention_cache_constructs_only_the_persisted_final_graph(
     tmp_path,
     monkeypatch,

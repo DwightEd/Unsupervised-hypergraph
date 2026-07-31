@@ -417,6 +417,10 @@ class OriginalHypergraphCollector:
                 diagonal_by_head.to(dtype=self.cache_dtype)
             )
         if self.cache_dtype is not None and not self.build_graph:
+            # Preserve the original row-wise implementation's threshold
+            # semantics: half-precision attention is promoted before the
+            # strict comparison against the Python float cache floor.
+            response_attention = response_attention.to(torch.float32)
             response_length = self.sequence_length - self.response_idx
             centers = torch.arange(
                 self.response_idx,

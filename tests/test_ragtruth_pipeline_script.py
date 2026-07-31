@@ -175,7 +175,7 @@ def test_training_stage_uses_validated_graphs_without_running_extraction():
     assert 'HG_ROOT="${HG_ROOT:-' in script
     assert 'TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-4}"' in script
     assert (
-        'MAX_BATCH_INCIDENCES="${MAX_BATCH_INCIDENCES:-1000000}"'
+        'MAX_BATCH_INCIDENCES="${MAX_BATCH_INCIDENCES:-200000}"'
         in script
     )
     assert "train_unsupervised_hypergraph.py" in script
@@ -198,7 +198,7 @@ def test_remote_instructions_document_independent_cache_resume_and_training():
     assert "HG_ROOT=" in instructions
     assert "RESUME_EXTRACTION=1" in instructions
     assert "TRAIN_BATCH_SIZE=4" in instructions
-    assert "MAX_BATCH_INCIDENCES=1000000" in instructions
+    assert "MAX_BATCH_INCIDENCES=200000" in instructions
 
 
 def test_pipeline_evaluates_predictions_after_detector_training():

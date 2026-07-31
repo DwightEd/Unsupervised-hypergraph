@@ -190,7 +190,7 @@ evaluate without invoking extraction again:
 HG_ROOT=/absolute/path/to/new_empty_hypergraph_root \
 RUN_ROOT=/absolute/path/to/new_empty_training_run_root \
 TRAIN_BATCH_SIZE=4 \
-MAX_BATCH_INCIDENCES=1000000 \
+MAX_BATCH_INCIDENCES=200000 \
 PYTHON_BIN="$(command -v python)" \
 CUDA_VISIBLE_DEVICES=0 \
 nohup bash ./run_ragtruth_train_evaluate.sh \
@@ -198,10 +198,12 @@ nohup bash ./run_ragtruth_train_evaluate.sh \
 ```
 
 The formal launcher batches up to four disjoint hypergraphs per optimizer
-step, while capping the clean-side incidence total at one million. No padding
-or cross-graph message passing is introduced. Lower
-`MAX_BATCH_INCIDENCES` or set `TRAIN_BATCH_SIZE=1` if CUDA memory is tight;
-the latter preserves the original one-graph-per-step training trajectory.
+step, while capping the clean-side incidence total at 200,000. No padding or
+cross-graph message passing is introduced. A single graph is never split, so
+one graph larger than the cap still runs alone and can still exhaust CUDA
+memory. Lower `MAX_BATCH_INCIDENCES` or set `TRAIN_BATCH_SIZE=1` if CUDA
+memory is tight; the latter preserves the original one-graph-per-step training
+trajectory.
 
 Cache reuse is fail-closed: every loaded cache is checked against the current
 dataset, observer, tokenizer, full-context policy, dtype, floor, split, token
