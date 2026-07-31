@@ -1,25 +1,50 @@
 # Unsupervised HyperCHARM Hallucination Detection
 
 This repository converts the original supervised token-level HyperCHARM
-detector into a label-free graph anomaly detector **without changing the
-original HyperCHARM model implementation**.
+detector into a label-free graph anomaly detector while preserving its
+node-to-hyperedge-to-node equations, parameterization, and checkpoint state
+schema.
 
 ## What is preserved
 
 - `train_hypergraph.py::HyperCharm`
 - `train_hypergraph.py::HyperCHARM`
 - the original node → hyperedge → node message passing
+- the original parameter names and tensor shapes
 - the original hypergraph fields and input contract
 
 `train_unsupervised_hypergraph.py` imports that original class directly.
 `HyperCHARMEmbeddingAdapter` only observes the final message-passing output
 through a read-only PyTorch forward hook. It does not define another encoder.
+The unused `torch_geometric.nn.MessagePassing` base was replaced with
+`torch.nn.Module`; the forward equations continue to use the original
+PyTorch `index_add_` implementation.
 
-The formal RAGTruth builder also preserves the original construction rule:
-all decoder layers and all attention heads are flattened in layer-major order,
-then each head independently creates response-centered hyperedges from
-`attention > tau`. It does not select one layer, average heads, apply top-k, or
-truncate the prompt/response.
+## Relationship to the supervised repository
+
+The source baseline is
+[`DwightEd/hypergraph-hallucination`](https://github.com/DwightEd/hypergraph-hallucination)
+at `master@2b79a321`. This repository was initialized with a separate root
+commit instead of preserving that repository's Git ancestry. Consequently,
+GitHub presents the copied files as newly added even when their contents are
+identical. That history split is not required by the method.
+
+The method change is broader than replacing `BCEWithLogitsLoss`: the original
+trainer also uses labels for class weighting, validation splitting, early
+stopping, and hyperparameter selection. The formal unsupervised path therefore
+adds a label-free loader, random fit/validation/calibration splits, a one-class
+objective, label-free checkpoint selection, and score-threshold calibration.
+RAGTruth joining, attention extraction, graph validation, caching, provenance,
+checkpoint replay, and shell orchestration are experiment infrastructure, not
+part of the loss itself.
+
+The formal RAGTruth builder uses a normalized construction policy derived from
+the original scripts: all decoder layers and all attention heads are flattened
+in layer-major order, then each head independently creates response-centered
+hyperedges from `attention > tau`. This is intentionally not a literal
+loss-only reproduction: the legacy `processed_hypergraph.py` has an
+unconditional first-head `break` and a top-k fallback, while the formal builder
+uses every head and no fallback. It also does not truncate the prompt/response.
 
 The extractor can persist one reusable attention cache per response. Each
 cache stores every layer/head diagonal plus a sparse CSR representation of
@@ -78,11 +103,14 @@ separate post-hoc evaluator.
 Install a PyTorch 2.1+ build appropriate for the machine first, then:
 
 ```bash
-pip install -r requirements-ragtruth.txt
+python -m pip install -r requirements-ragtruth.txt
 ```
 
-`torch-geometric` is required because the unchanged original HyperCHARM class
-inherits its `MessagePassing` base.
+The formal RAGTruth extraction, graph construction, unsupervised training, and
+checkpoint replay pipeline does not require `torch-geometric`. Legacy
+supervised utilities such as `train_charm_grid.py`,
+`train_charm_response.py`, and `train_hyper_newresponse.py` still require PyG
+when run directly.
 
 ## Fresh end-to-end run
 
@@ -157,9 +185,10 @@ Outputs:
   AUPR, and thresholded metrics;
 - `evaluation_report.txt`: compact overall and per-task AUROC/AUPR report.
 
-Formal evaluation also reloads `model.pt`, reconstructs the imported original
-HyperCHARM, and replays all held-out scores before accepting the metrics.
-Metrics use the replayed scores rather than the serialized prediction values.
+Formal evaluation also reloads `model.pt`, reconstructs the original
+HyperCHARM forward computation and state schema, and replays all held-out
+scores before accepting the metrics. Metrics use the replayed scores rather
+than the serialized prediction values.
 The one-command example is a single observer/generator/seed experiment;
 broader claims require additional generators and seeds.
 

@@ -1,5 +1,10 @@
 # Experiment Audit Report
 
+> Historical audit snapshot. Its recorded source hashes describe the audited
+> commit only and do not cover later dependency-removal changes. Run a new
+> audit against the result-producing commit before using it as current
+> experiment evidence.
+
 **Date**: 2026-07-31
 
 **Auditor**: GPT-5.6-Sol ultra (fresh same-family agent, read-only, provisional)

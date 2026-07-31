@@ -8,10 +8,13 @@ The active unsupervised path instantiates:
 from train_hypergraph import HyperCHARM
 ```
 
-The source and forward computation of `HyperCharm` and `HyperCHARM` are not
-modified. A forward hook on `model.layers[-1]` observes its token embeddings
-\(h_i\). The supervised `pred` head is frozen; it remains in the state dict but
-is not used to create anomaly scores.
+The forward equations, parameter names, and state schema of `HyperCharm` and
+`HyperCHARM` are preserved. The unused PyG `MessagePassing` base is replaced
+with `torch.nn.Module`; node → hyperedge → node propagation remains the
+original manual `index_add_` computation. A forward hook on
+`model.layers[-1]` observes its token embeddings \(h_i\). The supervised
+`pred` head is frozen; it remains in the state dict but is not used to create
+anomaly scores.
 
 This is materially different from defining a new autoencoder or replacing the
 node → hyperedge → node propagation.

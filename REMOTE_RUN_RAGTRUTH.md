@@ -77,8 +77,9 @@ generator, and task, the extractor:
 3. tokenizes the complete text without `truncation` or `max_length`;
 4. runs Meta-Llama-3.1 with eager attention;
 5. consumes every decoder layer and every attention head;
-6. applies the original per-head `attention > tau` hyperedge rule with no
-   cross-head averaging, no top-k, and no fallback;
+6. applies the normalized per-head `attention > tau` policy with no cross-head
+   averaging, no top-k, and no fallback; unlike the executable legacy script,
+   it processes every head;
 7. atomically saves the reusable attention subset and one compact graph.
 
 The saved attention subset contains `[layers, heads, tokens]` diagonals for
@@ -136,10 +137,12 @@ variables, the final files are:
 The last report contains response- and token-level AUROC/AUPR. The evaluator
 rejects missing predictions, mixed thresholds, inconsistent response labels or
 decisions, and graph/prediction/checkpoint provenance mismatches. Before
-reporting metrics, it loads `model.pt`, reconstructs the unchanged original
-HyperCHARM path, and reproduces every saved test score within fixed numerical
-tolerances. AUROC/AUPR and thresholded metrics are computed from those replayed
-scores; serialized prediction scores are consistency diagnostics only.
+reporting metrics, it loads `model.pt`, reconstructs the original HyperCHARM
+forward computation and state schema, and reproduces every saved test score
+within fixed numerical tolerances. The formal pipeline uses the torch-native
+`nn.Module` base and does not require `torch-geometric`. AUROC/AUPR and
+thresholded metrics are computed from those replayed scores; serialized
+prediction scores are consistency diagnostics only.
 
 These AUROC/AUPR values are additional ranking metrics over RAGTruth's released
 human span labels. They are not presented as directly comparable to the
