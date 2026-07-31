@@ -17,6 +17,8 @@ MODEL_PATH="${MODEL_PATH:-/share/home/tm902089733300000/a903202310/lys/models/Me
 GIT_REV="$(git rev-parse --short=12 HEAD)"
 EXTRACTION_TAG="${EXTRACTION_TAG:-original_all_layers_all_heads_full_context_v1_${GIT_REV}}"
 RUN_TAG="${RUN_TAG:-llama2_all_tasks_unsupervised_${EXTRACTION_TAG}_seed42}"
+ATTENTION_CACHE_TAG="${ATTENTION_CACHE_TAG:-llama31_llama2_ragtruth_all_layers_all_heads_full_context_v1}"
+ATTENTION_CACHE_ROOT="${ATTENTION_CACHE_ROOT:-$SCRIPT_DIR/outputs/attention_cache/$ATTENTION_CACHE_TAG}"
 HG_ROOT="${HG_ROOT:-/share/home/tm902089733300000/a903202310/lys/data/RAGTruth/hypergraphs/${EXTRACTION_TAG}}"
 RUN_ROOT="${RUN_ROOT:-/share/home/tm902089733300000/a903202310/lys/outputs/unsupervised_hypergraph/${RUN_TAG}}"
 LOG_ROOT="${LOG_ROOT:-$SCRIPT_DIR/logs/$RUN_TAG}"
@@ -25,6 +27,8 @@ REPORT_PATH="${REPORT_PATH:-$RUN_ROOT/evaluation_report.txt}"
 
 ATTENTION_TAU="${ATTENTION_TAU:-0.01}"
 DTYPE="${DTYPE:-auto}"
+ATTENTION_CACHE_DTYPE="${ATTENTION_CACHE_DTYPE:-float16}"
+ATTENTION_CACHE_FLOOR="${ATTENTION_CACHE_FLOOR:-0.01}"
 CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 RESUME_EXTRACTION="${RESUME_EXTRACTION:-0}"
 
@@ -76,12 +80,19 @@ if [[ -d "$RUN_ROOT" ]] && find "$RUN_ROOT" -mindepth 1 -maxdepth 1 -print -quit
   exit 1
 fi
 
-mkdir -p "$HG_ROOT/train" "$HG_ROOT/test" "$RUN_ROOT" "$LOG_ROOT"
+mkdir -p \
+  "$ATTENTION_CACHE_ROOT/train" \
+  "$ATTENTION_CACHE_ROOT/test" \
+  "$HG_ROOT/train" \
+  "$HG_ROOT/test" \
+  "$RUN_ROOT" \
+  "$LOG_ROOT"
 
 printf 'Resolved project: %s\n' "$SCRIPT_DIR"
 printf 'Git commit:       %s\n' "$(git rev-parse HEAD)"
 printf 'Dataset:          %s\n' "$DATA_ROOT"
 printf 'Observer model:   %s\n' "$MODEL_PATH"
+printf 'Attention cache:  %s\n' "$ATTENTION_CACHE_ROOT"
 printf 'Hypergraphs:      %s\n' "$HG_ROOT"
 printf 'Run outputs:      %s\n' "$RUN_ROOT"
 printf 'Extraction mode:  all layers, all heads, full context, no truncation\n'
@@ -117,6 +128,9 @@ build_and_validate_split() {
     --dataset-dir "$DATA_ROOT" \
     --model-path "$MODEL_PATH" \
     --output-dir "$graph_dir" \
+    --attention-cache-dir "$ATTENTION_CACHE_ROOT/$split" \
+    --attention-cache-dtype "$ATTENTION_CACHE_DTYPE" \
+    --attention-cache-floor "$ATTENTION_CACHE_FLOOR" \
     --split "$split" \
     --generator-model llama-2-7b-chat \
     --task-type all \

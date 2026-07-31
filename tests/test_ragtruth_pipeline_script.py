@@ -23,6 +23,10 @@ def test_pipeline_builds_train_and_test_graphs_before_training_detector():
     assert "--fail-fast" not in script
     assert "full_context" in script
     assert "all layers, all heads, full context, no truncation" in script
+    assert "--attention-cache-dir \"$ATTENTION_CACHE_ROOT/$split\"" in script
+    assert "--attention-cache-dtype \"$ATTENTION_CACHE_DTYPE\"" in script
+    assert "--attention-cache-floor \"$ATTENTION_CACHE_FLOOR\"" in script
+    assert "$SCRIPT_DIR/outputs/attention_cache/" in script
     assert "--attention-layer" not in script
     assert "--top-k \"$HYPEREDGE_TOP_K\"" not in script
     assert "--contamination 0.10" in script

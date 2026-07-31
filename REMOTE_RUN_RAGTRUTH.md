@@ -20,6 +20,13 @@ This command is one experiment scope: one observer, one evaluated generator,
 all three tasks, and one seed. Multi-seed or cross-generator conclusions
 require separate runs with new tags.
 
+Attention caches default to the project-local directory
+`outputs/attention_cache/$ATTENTION_CACHE_TAG/{train,test}`. The first run
+performs teacher forcing and saves one `attention_*.pt` file per response.
+Later runs can rebuild hypergraphs with a new `EXTRACTION_TAG` or a different
+`ATTENTION_TAU` from those files without another model forward, as long as
+`ATTENTION_TAU >= ATTENTION_CACHE_FLOOR` (both default to `0.01`).
+
 ## Run
 
 ```bash
@@ -51,7 +58,14 @@ generator, and task, the extractor:
 5. consumes every decoder layer and every attention head;
 6. applies the original per-head `attention > tau` hyperedge rule with no
    cross-head averaging, no top-k, and no fallback;
-7. saves one compact graph atomically.
+7. atomically saves the reusable attention subset and one compact graph.
+
+The saved attention subset contains `[layers, heads, tokens]` diagonals for
+node attributes and CSR-encoded response-query values strictly above
+`ATTENTION_CACHE_FLOOR` for hyperedges. It omits unused prompt-query rows and
+dense near-zero entries, avoiding the prohibitive size of full
+`[layers, heads, tokens, tokens]` tensors. It reconstructs any graph whose
+`tau` is at least the recorded floor.
 
 For Meta-Llama-3.1-8B-Instruct, the expected node feature dimension is normally
 `32 layers × 32 heads = 1024`. The exact values are read from `config.json` and
@@ -81,10 +95,13 @@ attention threshold.
 ## Outputs
 
 At startup the script prints the effective `HG_ROOT`, `RUN_ROOT`, and Git
-commit. The defaults shown above are absolute; explicit environment overrides
-are printed as supplied. With the default output variables, the final files
-are:
+commit, together with `ATTENTION_CACHE_ROOT`. With the default output
+variables, the final files are:
 
+- `$ATTENTION_CACHE_ROOT/train/attention_*.pt`
+- `$ATTENTION_CACHE_ROOT/train/manifest.json`
+- `$ATTENTION_CACHE_ROOT/test/attention_*.pt`
+- `$ATTENTION_CACHE_ROOT/test/manifest.json`
 - `$HG_ROOT/train/manifest.json`
 - `$HG_ROOT/train/validation_report.json`
 - `$HG_ROOT/test/manifest.json`
@@ -123,3 +140,28 @@ Use a new `EXTRACTION_TAG` if any extraction setting or code changed. If
 training already created files in `RUN_ROOT`, the runner intentionally refuses
 to overwrite them; choose a new `RUN_TAG` before reusing the validated graph
 extraction.
+
+## Rebuild graphs from saved attention
+
+After the first completed extraction, choose fresh graph/run tags while
+keeping the same attention cache tag:
+
+```bash
+ATTENTION_CACHE_TAG=llama31_llama2_ragtruth_all_layers_all_heads_full_context_v1 \
+ATTENTION_CACHE_FLOOR=0.01 \
+EXTRACTION_TAG=original_rebuild_tau005 \
+RUN_TAG=unsupervised_original_rebuild_tau005_seed42 \
+ATTENTION_TAU=0.05 \
+CUDA_VISIBLE_DEVICES=0 \
+nohup bash ./run_ragtruth_train_test.sh > rebuild_from_attention.log 2>&1 & echo $!
+```
+
+The extractor validates each attention-cache fingerprint and builds the new
+graphs offline. A cache mismatch fails closed instead of silently rerunning or
+mixing artifacts. Changing the dataset, observer, tokenizer, full-context
+tokenization contract, model forward dtype, cache dtype, or cache floor
+requires a new `ATTENTION_CACHE_TAG`. Requesting `ATTENTION_TAU` below the
+saved floor fails with an explicit error. Existing hypergraphs created before
+this cache feature do not contain the response attention rows, so they cannot
+retroactively produce the cache; one new teacher-forcing extraction is
+required once.

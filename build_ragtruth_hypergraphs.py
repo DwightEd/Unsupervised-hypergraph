@@ -16,6 +16,7 @@ import torch
 
 
 BUILDER_SCHEMA = "original-all-layers-all-heads-full-context-v1"
+ATTENTION_CACHE_SCHEMA = "ragtruth-all-layers-all-heads-sparse-response-csr-v1"
 INPUT_POLICY = "full_context_no_truncation"
 CONSTRUCTION_POLICY = "original_layer_head_response_hyperedges"
 ORIGINAL_SYSTEM_PROMPT = "You are a helpful assistant."
@@ -279,6 +280,8 @@ class OriginalHypergraphCollector:
         num_layers: int,
         heads_per_layer: int,
         tau: float,
+        cache_dtype: torch.dtype | None = None,
+        cache_floor: float | None = None,
     ) -> None:
         if num_layers <= 0 or heads_per_layer <= 0:
             raise ValueError("the observer must expose positive layer/head counts")
@@ -291,6 +294,15 @@ class OriginalHypergraphCollector:
         self.heads_per_layer = int(heads_per_layer)
         self.total_heads = self.num_layers * self.heads_per_layer
         self.tau = float(tau)
+        self.cache_dtype = cache_dtype
+        self.cache_floor = cache_floor
+        if self.cache_dtype is not None:
+            if self.cache_floor is None or self.cache_floor <= 0:
+                raise ValueError(
+                    "a positive cache_floor is required when caching attention"
+                )
+            if self.tau < self.cache_floor:
+                raise ValueError("tau must be greater than or equal to cache_floor")
         self.sequence_length = int(self.token_ids.numel())
         self.node_features = torch.empty(
             (self.sequence_length, self.total_heads),
@@ -302,6 +314,11 @@ class OriginalHypergraphCollector:
         self.hyperedge_marks: list[torch.Tensor] = []
         self.member_counts: list[int] = []
         self.layers_seen: list[int] = []
+        self.cached_diagonals: list[torch.Tensor] = []
+        self.cached_row_ptr: list[int] = [0]
+        self.cached_column_indices: list[torch.Tensor] = []
+        self.cached_values: list[torch.Tensor] = []
+        self.cached_nnz = 0
 
     def consume_layer(self, layer_index: int, attention: torch.Tensor) -> None:
         """Consume exactly one [1, H, T, T] attention tensor, then release it."""
@@ -331,27 +348,90 @@ class OriginalHypergraphCollector:
             )
 
         layer_attention = attention[0].detach()
-        diagonal = (
-            layer_attention.diagonal(dim1=-2, dim2=-1)
-            .transpose(0, 1)
-            .to(device="cpu", dtype=torch.float32)
-            .clamp_(0.0, 1.0)
+        diagonal_by_head = layer_attention.diagonal(dim1=-2, dim2=-1).to(
+            device="cpu",
+            dtype=torch.float32,
         )
+        response_attention = layer_attention[
+            :,
+            self.response_idx :,
+            :,
+        ].to(device="cpu")
+        self.consume_compact_layer(
+            layer_index,
+            diagonal_by_head,
+            response_attention,
+        )
+
+    def consume_compact_layer(
+        self,
+        layer_index: int,
+        diagonal_by_head: torch.Tensor,
+        response_attention: torch.Tensor,
+    ) -> None:
+        """Consume the lossless subset needed by the original construction."""
+
+        expected_layer = len(self.layers_seen)
+        if layer_index != expected_layer:
+            raise AttentionCaptureError(
+                f"expected attention layer {expected_layer}, got {layer_index}"
+            )
+        expected_diagonal_shape = (self.heads_per_layer, self.sequence_length)
+        expected_response_shape = (
+            self.heads_per_layer,
+            self.sequence_length - self.response_idx,
+            self.sequence_length,
+        )
+        if tuple(diagonal_by_head.shape) != expected_diagonal_shape:
+            raise AttentionCaptureError(
+                f"layer {layer_index} diagonal has shape "
+                f"{tuple(diagonal_by_head.shape)}; expected "
+                f"{expected_diagonal_shape}"
+            )
+        if tuple(response_attention.shape) != expected_response_shape:
+            raise AttentionCaptureError(
+                f"layer {layer_index} response attention has shape "
+                f"{tuple(response_attention.shape)}; expected "
+                f"{expected_response_shape}"
+            )
+
+        diagonal_by_head = diagonal_by_head.detach().to(
+            device="cpu",
+            dtype=torch.float32,
+        )
+        response_attention = response_attention.detach().to(device="cpu")
+        diagonal = diagonal_by_head.transpose(0, 1).clamp(0.0, 1.0)
         feature_start = layer_index * self.heads_per_layer
         self.node_features[
             :, feature_start : feature_start + self.heads_per_layer
         ] = diagonal
+        if self.cache_dtype is not None:
+            self.cached_diagonals.append(
+                diagonal_by_head.to(dtype=self.cache_dtype)
+            )
 
         for local_head in range(self.heads_per_layer):
             global_head = feature_start + local_head
             normalized_head = float(global_head) / max(1.0, self.total_heads - 1)
-            head_attention = layer_attention[
-                local_head,
-                self.response_idx :,
-                :,
-            ].to(device="cpu", dtype=torch.float32)
+            head_attention = response_attention[local_head].to(torch.float32)
+            head_cache_columns: list[torch.Tensor] = []
+            head_cache_values: list[torch.Tensor] = []
             for relative_center, row in enumerate(head_attention):
                 center = self.response_idx + relative_center
+                if self.cache_dtype is not None:
+                    cache_selected = torch.nonzero(
+                        row[:center] > self.cache_floor,
+                        as_tuple=False,
+                    ).flatten()
+                    if cache_selected.numel():
+                        head_cache_columns.append(
+                            cache_selected.to(torch.int32)
+                        )
+                        head_cache_values.append(
+                            row[cache_selected].to(self.cache_dtype)
+                        )
+                        self.cached_nnz += int(cache_selected.numel())
+                    self.cached_row_ptr.append(self.cached_nnz)
                 selected = torch.nonzero(
                     row[:center] > self.tau,
                     as_tuple=False,
@@ -390,9 +470,133 @@ class OriginalHypergraphCollector:
                     )
                 )
                 self.member_counts.append(member_count)
+            if head_cache_columns:
+                self.cached_column_indices.append(
+                    torch.cat(head_cache_columns)
+                )
+                self.cached_values.append(torch.cat(head_cache_values))
             del head_attention
 
         self.layers_seen.append(layer_index)
+
+    def consume_sparse_layer(
+        self,
+        layer_index: int,
+        diagonal_by_head: torch.Tensor,
+        row_ptr: torch.Tensor,
+        column_indices: torch.Tensor,
+        values: torch.Tensor,
+    ) -> None:
+        """Consume one layer from the persisted sparse response-row cache."""
+
+        expected_layer = len(self.layers_seen)
+        if layer_index != expected_layer:
+            raise AttentionCaptureError(
+                f"expected attention layer {expected_layer}, got {layer_index}"
+            )
+        if tuple(diagonal_by_head.shape) != (
+            self.heads_per_layer,
+            self.sequence_length,
+        ):
+            raise AttentionCaptureError("cached attention diagonal shape mismatch")
+        rows_per_layer = self.heads_per_layer * (
+            self.sequence_length - self.response_idx
+        )
+        if row_ptr.numel() != rows_per_layer + 1:
+            raise AttentionCaptureError("cached CSR row pointer shape mismatch")
+
+        diagonal_by_head = diagonal_by_head.to(torch.float32)
+        feature_start = layer_index * self.heads_per_layer
+        self.node_features[
+            :, feature_start : feature_start + self.heads_per_layer
+        ] = diagonal_by_head.transpose(0, 1).clamp(0.0, 1.0)
+        response_length = self.sequence_length - self.response_idx
+
+        for local_head in range(self.heads_per_layer):
+            global_head = feature_start + local_head
+            normalized_head = float(global_head) / max(1.0, self.total_heads - 1)
+            for relative_center in range(response_length):
+                local_row = local_head * response_length + relative_center
+                start = int(row_ptr[local_row].item())
+                end = int(row_ptr[local_row + 1].item())
+                center = self.response_idx + relative_center
+                row_columns = column_indices[start:end].to(torch.long)
+                row_values = values[start:end].to(torch.float32)
+                keep = row_values > self.tau
+                selected = row_columns[keep]
+                selected_values = row_values[keep]
+                if selected.numel() == 0:
+                    continue
+
+                members = torch.cat(
+                    [selected, selected.new_tensor([center])],
+                )
+                edge_id = len(self.hyperedge_attributes)
+                member_count = int(members.numel())
+                self.incidence_nodes.append(members)
+                self.incidence_edges.append(
+                    torch.full((member_count,), edge_id, dtype=torch.long)
+                )
+                center_attention = diagonal_by_head[local_head, center].reshape(1)
+                attention_values = torch.cat(
+                    [selected_values, center_attention]
+                )
+                mean_value = float(attention_values.mean().item())
+                max_value = float(attention_values.max().item())
+                self.hyperedge_attributes.append(
+                    torch.tensor(
+                        [
+                            max(0.0, min(mean_value, 1.0)),
+                            max(0.0, min(max_value, 1.0)),
+                            max(0.0, min(normalized_head, 1.0)),
+                        ],
+                        dtype=torch.float32,
+                    )
+                )
+                crosses_prompt = bool(
+                    (selected < self.response_idx).any().item()
+                )
+                self.hyperedge_marks.append(
+                    torch.tensor(
+                        [1.0, 0.0] if crosses_prompt else [0.0, 1.0],
+                        dtype=torch.float32,
+                    )
+                )
+                self.member_counts.append(member_count)
+
+        self.layers_seen.append(layer_index)
+
+    def attention_cache(self) -> dict[str, Any]:
+        if self.cache_dtype is None:
+            raise RuntimeError("attention caching was not enabled")
+        expected_layers = list(range(self.num_layers))
+        if self.layers_seen != expected_layers:
+            raise AttentionCaptureError(
+                f"captured layers {self.layers_seen}; expected {expected_layers}"
+            )
+        expected_rows = self.total_heads * (
+            self.sequence_length - self.response_idx
+        )
+        if len(self.cached_diagonals) != self.num_layers:
+            raise AttentionCaptureError("the attention cache is incomplete")
+        if len(self.cached_row_ptr) != expected_rows + 1:
+            raise AttentionCaptureError("the sparse attention cache is incomplete")
+        if self.cached_column_indices:
+            column_indices = torch.cat(self.cached_column_indices)
+            values = torch.cat(self.cached_values)
+        else:
+            column_indices = torch.zeros(0, dtype=torch.int32)
+            values = torch.zeros(0, dtype=self.cache_dtype)
+        return {
+            "attention_diagonal": torch.stack(self.cached_diagonals),
+            "response_row_ptr": torch.tensor(
+                self.cached_row_ptr,
+                dtype=torch.int64,
+            ),
+            "response_column_indices": column_indices,
+            "response_values": values,
+            "attention_floor": float(self.cache_floor),
+        }
 
     def finalize(self) -> dict[str, Any]:
         expected_layers = list(range(self.num_layers))
@@ -441,7 +645,9 @@ def extract_original_hypergraph(
     token_ids: torch.Tensor,
     y_token: torch.Tensor,
     tau: float,
-) -> dict[str, Any]:
+    attention_cache_dtype: torch.dtype | None = None,
+    attention_cache_floor: float | None = None,
+) -> dict[str, Any] | tuple[dict[str, Any], dict[str, Any]]:
     """Run one full forward while compacting every layer/head immediately."""
 
     backbone = getattr(model, "model", None)
@@ -472,6 +678,8 @@ def extract_original_hypergraph(
         num_layers=expected_layers,
         heads_per_layer=expected_heads,
         tau=tau,
+        cache_dtype=attention_cache_dtype,
+        cache_floor=attention_cache_floor,
     )
     handles: list[Any] = []
 
@@ -521,7 +729,10 @@ def extract_original_hypergraph(
         for handle in handles:
             handle.remove()
 
-    return collector.finalize()
+    graph = collector.finalize()
+    if attention_cache_dtype is None:
+        return graph
+    return graph, collector.attention_cache()
 
 
 def validate_graph_artifact(
@@ -723,6 +934,28 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--attention-cache-dir",
+        type=Path,
+        help=(
+            "Save/load one compact attention .pt per sample. Rebuilding "
+            "hypergraphs from this directory does not run teacher forcing."
+        ),
+    )
+    parser.add_argument(
+        "--attention-cache-dtype",
+        choices=("float16", "bfloat16", "float32"),
+        default="float16",
+    )
+    parser.add_argument(
+        "--attention-cache-floor",
+        type=float,
+        help=(
+            "Persist attention values strictly above this floor. Cached "
+            "hypergraphs may only be rebuilt with tau >= this value. "
+            "Defaults to the current --tau."
+        ),
+    )
     parser.add_argument("--split", choices=("train", "test"), required=True)
     parser.add_argument("--generator-model", default="llama-2-7b-chat")
     parser.add_argument(
@@ -764,6 +997,16 @@ def _resolve_dtype(name: str, device: torch.device) -> torch.dtype:
     if device.type == "cuda":
         return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     return torch.float32
+
+
+def _resolve_attention_cache_dtype(name: str) -> torch.dtype:
+    if name == "float16":
+        return torch.float16
+    if name == "bfloat16":
+        return torch.bfloat16
+    if name == "float32":
+        return torch.float32
+    raise ValueError(f"unsupported attention cache dtype: {name}")
 
 
 def _load_observer(
@@ -857,6 +1100,25 @@ def build_extraction_spec(
         "top_k": None,
         "tau_rule": "strict_greater_than",
         "tau": float(args.tau),
+        "attention_source": (
+            "sparse_response_attention_cache"
+            if getattr(args, "attention_cache_dir", None) is not None
+            else "direct_model_forward"
+        ),
+        "attention_cache_dtype": (
+            getattr(args, "attention_cache_dtype", "float16")
+            if getattr(args, "attention_cache_dir", None) is not None
+            else None
+        ),
+        "attention_cache_floor": (
+            float(
+                getattr(args, "attention_cache_floor", None)
+                if getattr(args, "attention_cache_floor", None) is not None
+                else args.tau
+            )
+            if getattr(args, "attention_cache_dir", None) is not None
+            else None
+        ),
         "dataset_dir": str(dataset_dir),
         "dataset_files_sha256": dataset_files,
         "model_path": str(model_path),
@@ -882,6 +1144,284 @@ def build_extraction_spec(
     }
 
 
+def build_attention_cache_spec(
+    extraction_spec: dict[str, Any],
+    cache_dtype: torch.dtype,
+    attention_floor: float,
+) -> dict[str, Any]:
+    """Fingerprint model replay independently of downstream graph rules."""
+
+    replay_keys = (
+        "input_policy",
+        "quality_policy",
+        "label_policy",
+        "system_prompt",
+        "tokenization_policy",
+        "truncation",
+        "all_layers",
+        "all_heads",
+        "dataset_dir",
+        "dataset_files_sha256",
+        "model_path",
+        "model_files_sha256",
+        "model_class",
+        "tokenizer_class",
+        "transformers_version",
+        "tokenizers_version",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "max_position_embeddings",
+        "split",
+        "generator_model",
+        "task_type",
+        "dtype",
+        "attn_implementation",
+        "torch_version",
+    )
+    return {
+        "attention_cache_schema": ATTENTION_CACHE_SCHEMA,
+        "cache_dtype": str(cache_dtype),
+        "attention_floor": float(attention_floor),
+        **{key: extraction_spec[key] for key in replay_keys},
+    }
+
+
+def _complete_graph_metadata(
+    graph: dict[str, Any],
+    sample: dict[str, Any],
+    *,
+    response_idx: int,
+    token_labels: torch.Tensor,
+    input_length: int,
+    tau: float,
+    extraction_fingerprint: str,
+    attention_cache_fingerprint: str | None,
+) -> dict[str, Any]:
+    graph.update(
+        {
+            "source_id": str(sample["source_id"]),
+            "response_id": str(sample["id"]),
+            "split": str(sample["split"]),
+            "task_type": str(sample["task_type"]),
+            "generator_model": str(sample["model"]),
+            "quality": sample.get("quality"),
+            "response_label": float(
+                token_labels[response_idx:].any().item()
+            ),
+            "extraction_fingerprint": extraction_fingerprint,
+            "attention_cache_fingerprint": attention_cache_fingerprint,
+            "builder_schema": BUILDER_SCHEMA,
+            "input_policy": INPUT_POLICY,
+            "construction_policy": CONSTRUCTION_POLICY,
+            "quality_policy": QUALITY_POLICY,
+            "label_policy": LABEL_POLICY,
+            "was_truncated": False,
+            "input_length": input_length,
+            "original_input_length": input_length,
+            "prompt_token_count": response_idx,
+            "response_token_count": input_length - response_idx,
+            "tau": float(tau),
+        }
+    )
+    return graph
+
+
+def _attention_cache_payload(
+    compact_attention: dict[str, Any],
+    sample: dict[str, Any],
+    *,
+    input_ids: torch.Tensor,
+    response_idx: int,
+    token_labels: torch.Tensor,
+    attention_cache_fingerprint: str,
+    cache_dtype: torch.dtype,
+) -> dict[str, Any]:
+    diagonal = compact_attention["attention_diagonal"]
+    return {
+        "attention_cache_schema": ATTENTION_CACHE_SCHEMA,
+        "attention_cache_fingerprint": attention_cache_fingerprint,
+        "cache_dtype": str(cache_dtype),
+        "source_id": str(sample["source_id"]),
+        "response_id": str(sample["id"]),
+        "split": str(sample["split"]),
+        "task_type": str(sample["task_type"]),
+        "generator_model": str(sample["model"]),
+        "quality": sample.get("quality"),
+        "input_policy": INPUT_POLICY,
+        "was_truncated": False,
+        "token_ids": input_ids.detach().cpu().to(torch.long),
+        "y_token": token_labels.detach().cpu().to(torch.float32),
+        "response_idx": int(response_idx),
+        "num_attention_layers": int(diagonal.size(0)),
+        "num_attention_heads": int(diagonal.size(1)),
+        "attention_diagonal": diagonal,
+        "response_row_ptr": compact_attention["response_row_ptr"],
+        "response_column_indices": compact_attention[
+            "response_column_indices"
+        ],
+        "response_values": compact_attention["response_values"],
+        "attention_floor": float(compact_attention["attention_floor"]),
+    }
+
+
+def validate_attention_cache(
+    cache: dict[str, Any],
+    *,
+    expected_fingerprint: str,
+    sample: dict[str, Any],
+    input_ids: torch.Tensor,
+    response_idx: int,
+    token_labels: torch.Tensor,
+    expected_layers: int,
+    expected_heads: int,
+    expected_attention_floor: float,
+) -> None:
+    """Fail closed if a cached replay tensor is stale or misaligned."""
+
+    required = {
+        "attention_cache_schema",
+        "attention_cache_fingerprint",
+        "cache_dtype",
+        "source_id",
+        "response_id",
+        "split",
+        "task_type",
+        "generator_model",
+        "quality",
+        "input_policy",
+        "was_truncated",
+        "token_ids",
+        "y_token",
+        "response_idx",
+        "num_attention_layers",
+        "num_attention_heads",
+        "attention_diagonal",
+        "response_row_ptr",
+        "response_column_indices",
+        "response_values",
+        "attention_floor",
+    }
+    missing = sorted(required - cache.keys())
+    if missing:
+        raise ArtifactValidationError(
+            "attention cache is missing fields: " + ", ".join(missing)
+        )
+    if cache["attention_cache_schema"] != ATTENTION_CACHE_SCHEMA:
+        raise ArtifactValidationError("attention cache schema mismatch")
+    if cache["attention_cache_fingerprint"] != expected_fingerprint:
+        raise ArtifactValidationError("attention cache fingerprint mismatch")
+    if str(cache["response_id"]) != str(sample["id"]):
+        raise ArtifactValidationError("attention cache response_id mismatch")
+    if str(cache["source_id"]) != str(sample["source_id"]):
+        raise ArtifactValidationError("attention cache source_id mismatch")
+    if str(cache["split"]) != str(sample["split"]):
+        raise ArtifactValidationError("attention cache split mismatch")
+    if cache["input_policy"] != INPUT_POLICY or bool(cache["was_truncated"]):
+        raise ArtifactValidationError("attention cache violates full-context policy")
+    cached_token_ids = torch.as_tensor(cache["token_ids"]).flatten().to(torch.long)
+    cached_labels = torch.as_tensor(cache["y_token"]).flatten().to(torch.float32)
+    if not torch.equal(cached_token_ids, input_ids.detach().cpu().to(torch.long)):
+        raise ArtifactValidationError("attention cache token ids are stale")
+    if not torch.equal(
+        cached_labels,
+        token_labels.detach().cpu().to(torch.float32),
+    ):
+        raise ArtifactValidationError("attention cache token labels are stale")
+    if int(cache["response_idx"]) != int(response_idx):
+        raise ArtifactValidationError("attention cache response_idx mismatch")
+    if int(cache["num_attention_layers"]) != expected_layers:
+        raise ArtifactValidationError("attention cache layer count mismatch")
+    if int(cache["num_attention_heads"]) != expected_heads:
+        raise ArtifactValidationError("attention cache head count mismatch")
+    if float(cache["attention_floor"]) != float(expected_attention_floor):
+        raise ArtifactValidationError("attention cache floor mismatch")
+
+    num_tokens = int(input_ids.numel())
+    response_tokens = num_tokens - int(response_idx)
+    diagonal = torch.as_tensor(cache["attention_diagonal"])
+    row_ptr = torch.as_tensor(cache["response_row_ptr"]).flatten()
+    column_indices = torch.as_tensor(
+        cache["response_column_indices"]
+    ).flatten()
+    values = torch.as_tensor(cache["response_values"]).flatten()
+    if tuple(diagonal.shape) != (
+        expected_layers,
+        expected_heads,
+        num_tokens,
+    ):
+        raise ArtifactValidationError("attention cache diagonal shape mismatch")
+    expected_rows = expected_layers * expected_heads * response_tokens
+    if row_ptr.numel() != expected_rows + 1:
+        raise ArtifactValidationError("attention cache CSR row count mismatch")
+    if (
+        int(row_ptr[0].item()) != 0
+        or bool((row_ptr[1:] < row_ptr[:-1]).any().item())
+        or int(row_ptr[-1].item()) != values.numel()
+    ):
+        raise ArtifactValidationError("attention cache CSR row pointers are invalid")
+    if column_indices.numel() != values.numel():
+        raise ArtifactValidationError("attention cache CSR arrays do not align")
+    if column_indices.numel() and (
+        int(column_indices.min().item()) < 0
+        or int(column_indices.max().item()) >= num_tokens
+    ):
+        raise ArtifactValidationError("attention cache column index is invalid")
+    if str(diagonal.dtype) != str(cache["cache_dtype"]) or str(
+        values.dtype
+    ) != str(cache["cache_dtype"]):
+        raise ArtifactValidationError("attention cache tensor dtype mismatch")
+    if not torch.isfinite(diagonal).all() or not torch.isfinite(values).all():
+        raise ArtifactValidationError("attention cache contains non-finite values")
+
+
+def hypergraph_from_attention_cache(
+    cache: dict[str, Any],
+    *,
+    tau: float,
+) -> dict[str, Any]:
+    """Rebuild the original hypergraph without another model forward."""
+
+    attention_floor = float(cache["attention_floor"])
+    if tau < attention_floor:
+        raise ArtifactValidationError(
+            f"requested tau={tau} is below cached attention floor "
+            f"{attention_floor}; create a lower-floor cache with teacher forcing"
+        )
+    collector = OriginalHypergraphCollector(
+        response_idx=int(cache["response_idx"]),
+        token_ids=torch.as_tensor(cache["token_ids"]),
+        y_token=torch.as_tensor(cache["y_token"]),
+        num_layers=int(cache["num_attention_layers"]),
+        heads_per_layer=int(cache["num_attention_heads"]),
+        tau=tau,
+    )
+    diagonal = torch.as_tensor(cache["attention_diagonal"])
+    row_ptr = torch.as_tensor(cache["response_row_ptr"]).to(torch.int64)
+    column_indices = torch.as_tensor(
+        cache["response_column_indices"]
+    )
+    values = torch.as_tensor(cache["response_values"])
+    rows_per_layer = int(cache["num_attention_heads"]) * (
+        diagonal.size(2) - int(cache["response_idx"])
+    )
+    for layer_index in range(int(cache["num_attention_layers"])):
+        row_start = layer_index * rows_per_layer
+        row_end = row_start + rows_per_layer
+        value_start = int(row_ptr[row_start].item())
+        value_end = int(row_ptr[row_end].item())
+        layer_row_ptr = (
+            row_ptr[row_start : row_end + 1] - value_start
+        )
+        collector.consume_sparse_layer(
+            layer_index,
+            diagonal[layer_index],
+            layer_row_ptr,
+            column_indices[value_start:value_end],
+            values[value_start:value_end],
+        )
+    return collector.finalize()
+
+
 def build_sample_hypergraph(
     model: torch.nn.Module,
     tokenizer: Any,
@@ -905,36 +1445,120 @@ def build_sample_hypergraph(
         tau=tau,
     )
     input_length = int(input_ids.numel())
-    graph.update(
-        {
-            "source_id": str(sample["source_id"]),
-            "response_id": str(sample["id"]),
-            "split": str(sample["split"]),
-            "task_type": str(sample["task_type"]),
-            "generator_model": str(sample["model"]),
-            "quality": sample.get("quality"),
-            "response_label": float(token_labels[response_idx:].any().item()),
-            "extraction_fingerprint": extraction_fingerprint,
-            "builder_schema": BUILDER_SCHEMA,
-            "input_policy": INPUT_POLICY,
-            "construction_policy": CONSTRUCTION_POLICY,
-            "quality_policy": QUALITY_POLICY,
-            "label_policy": LABEL_POLICY,
-            "was_truncated": False,
-            "input_length": input_length,
-            "original_input_length": input_length,
-            "prompt_token_count": response_idx,
-            "response_token_count": input_length - response_idx,
-            "tau": float(tau),
-        }
+    return _complete_graph_metadata(
+        graph,
+        sample,
+        response_idx=response_idx,
+        token_labels=token_labels,
+        input_length=input_length,
+        tau=tau,
+        extraction_fingerprint=extraction_fingerprint,
+        attention_cache_fingerprint=None,
     )
-    return graph
+
+
+def build_sample_hypergraph_with_attention_cache(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    sample: dict[str, Any],
+    *,
+    device: torch.device,
+    tau: float,
+    extraction_fingerprint: str,
+    attention_cache_path: Path,
+    attention_cache_fingerprint: str,
+    attention_cache_dtype: torch.dtype,
+    attention_cache_floor: float,
+    expected_layers: int,
+    expected_heads: int,
+) -> tuple[dict[str, Any], bool]:
+    """Load cached attention or create it once, then build the hypergraph."""
+
+    input_ids, response_idx, token_labels = tokenize_ragtruth_sample(
+        tokenizer,
+        sample,
+    )
+    validate_context_length(model, input_ids.numel())
+    cache_hit = attention_cache_path.is_file()
+    if cache_hit:
+        cache = torch.load(
+            attention_cache_path,
+            map_location="cpu",
+            weights_only=True,
+        )
+        if not isinstance(cache, dict):
+            raise ArtifactValidationError(
+                f"{attention_cache_path} is not an attention cache dictionary"
+            )
+        validate_attention_cache(
+            cache,
+            expected_fingerprint=attention_cache_fingerprint,
+            sample=sample,
+            input_ids=input_ids,
+            response_idx=response_idx,
+            token_labels=token_labels,
+            expected_layers=expected_layers,
+            expected_heads=expected_heads,
+            expected_attention_floor=attention_cache_floor,
+        )
+        graph = hypergraph_from_attention_cache(cache, tau=tau)
+    else:
+        model_input = input_ids.unsqueeze(0).to(device)
+        attention_mask = torch.ones_like(model_input)
+        extracted = extract_original_hypergraph(
+            model,
+            input_ids=model_input,
+            attention_mask=attention_mask,
+            response_idx=response_idx,
+            token_ids=input_ids,
+            y_token=token_labels,
+            tau=tau,
+            attention_cache_dtype=attention_cache_dtype,
+            attention_cache_floor=attention_cache_floor,
+        )
+        graph, compact_attention = extracted
+        cache = _attention_cache_payload(
+            compact_attention,
+            sample,
+            input_ids=input_ids,
+            response_idx=response_idx,
+            token_labels=token_labels,
+            attention_cache_fingerprint=attention_cache_fingerprint,
+            cache_dtype=attention_cache_dtype,
+        )
+        _atomic_torch_save(cache, attention_cache_path)
+        # Build from the persisted representation on the first run too, so
+        # every later offline rebuild is byte-for-byte governed by one cache.
+        graph = hypergraph_from_attention_cache(cache, tau=tau)
+
+    input_length = int(input_ids.numel())
+    return (
+        _complete_graph_metadata(
+            graph,
+            sample,
+            response_idx=response_idx,
+            token_labels=token_labels,
+            input_length=input_length,
+            tau=tau,
+            extraction_fingerprint=extraction_fingerprint,
+            attention_cache_fingerprint=attention_cache_fingerprint,
+        ),
+        cache_hit,
+    )
 
 
 def main() -> None:
     args = _parse_args()
     if args.tau <= 0:
         raise ValueError("tau must be positive")
+    requested_cache_floor = getattr(args, "attention_cache_floor", None)
+    if requested_cache_floor is not None:
+        if requested_cache_floor <= 0:
+            raise ValueError("attention-cache-floor must be positive")
+        if args.tau < requested_cache_floor:
+            raise ValueError(
+                "tau must be greater than or equal to attention-cache-floor"
+            )
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is not available")
@@ -985,6 +1609,45 @@ def main() -> None:
     extraction_fingerprint = _fingerprint(extraction_spec)
     expected_layers = int(extraction_spec["num_hidden_layers"])
     expected_heads = int(extraction_spec["num_attention_heads"])
+    attention_cache_dir = (
+        Path(args.attention_cache_dir).resolve()
+        if getattr(args, "attention_cache_dir", None) is not None
+        else None
+    )
+    attention_cache_dtype = _resolve_attention_cache_dtype(
+        getattr(args, "attention_cache_dtype", "float16")
+    )
+    attention_cache_floor = (
+        float(requested_cache_floor)
+        if requested_cache_floor is not None
+        else float(args.tau)
+    )
+    attention_cache_spec = build_attention_cache_spec(
+        extraction_spec,
+        attention_cache_dtype,
+        attention_cache_floor,
+    )
+    attention_cache_fingerprint = _fingerprint(attention_cache_spec)
+    attention_manifest_path: Path | None = None
+    if attention_cache_dir is not None:
+        attention_cache_dir.mkdir(parents=True, exist_ok=True)
+        attention_manifest_path = attention_cache_dir / "manifest.json"
+        _atomic_json_dump(
+            {
+                "state": "in_progress",
+                "attention_cache_dir": str(attention_cache_dir),
+                "attention_cache_fingerprint": attention_cache_fingerprint,
+                "attention_cache_spec": attention_cache_spec,
+                "matched_samples": len(samples),
+                "expected_files": [
+                    f"attention_{_safe_sample_name(sample['id'])}.pt"
+                    for sample in samples
+                ],
+                "saved": 0,
+                "reused": 0,
+            },
+            attention_manifest_path,
+        )
     manifest_path = output_dir / "manifest.json"
     manifest: dict[str, Any] = {
         "state": "in_progress",
@@ -998,6 +1661,18 @@ def main() -> None:
         "expected_files": expected_names,
         "saved": 0,
         "resumed_valid": 0,
+        "attention_cache_dir": (
+            str(attention_cache_dir)
+            if attention_cache_dir is not None
+            else None
+        ),
+        "attention_cache_fingerprint": (
+            attention_cache_fingerprint
+            if attention_cache_dir is not None
+            else None
+        ),
+        "attention_cache_saved": 0,
+        "attention_cache_reused": 0,
         "failed": 0,
     }
     _atomic_json_dump(manifest, manifest_path)
@@ -1015,6 +1690,11 @@ def main() -> None:
                 "num_attention_layers": expected_layers,
                 "num_attention_heads": expected_heads,
                 "flattened_attention_heads": expected_layers * expected_heads,
+                "attention_cache_dir": (
+                    str(attention_cache_dir)
+                    if attention_cache_dir is not None
+                    else None
+                ),
             },
             ensure_ascii=False,
             indent=2,
@@ -1024,6 +1704,8 @@ def main() -> None:
 
     saved = 0
     resumed = 0
+    cache_saved = 0
+    cache_reused = 0
     active_response_id = ""
     try:
         for sample in tqdm(samples, desc=f"RAGTruth {args.split}"):
@@ -1067,14 +1749,37 @@ def main() -> None:
                 resumed += 1
                 continue
 
-            graph = build_sample_hypergraph(
-                model,
-                tokenizer,
-                sample,
-                device=device,
-                tau=args.tau,
-                extraction_fingerprint=extraction_fingerprint,
-            )
+            if attention_cache_dir is None:
+                graph = build_sample_hypergraph(
+                    model,
+                    tokenizer,
+                    sample,
+                    device=device,
+                    tau=args.tau,
+                    extraction_fingerprint=extraction_fingerprint,
+                )
+            else:
+                attention_cache_path = (
+                    attention_cache_dir / f"attention_{sample_name}.pt"
+                )
+                graph, cache_hit = build_sample_hypergraph_with_attention_cache(
+                    model,
+                    tokenizer,
+                    sample,
+                    device=device,
+                    tau=args.tau,
+                    extraction_fingerprint=extraction_fingerprint,
+                    attention_cache_path=attention_cache_path,
+                    attention_cache_fingerprint=attention_cache_fingerprint,
+                    attention_cache_dtype=attention_cache_dtype,
+                    attention_cache_floor=attention_cache_floor,
+                    expected_layers=expected_layers,
+                    expected_heads=expected_heads,
+                )
+                if cache_hit:
+                    cache_reused += 1
+                else:
+                    cache_saved += 1
             validate_graph_artifact(
                 graph,
                 expected_fingerprint=extraction_fingerprint,
@@ -1092,14 +1797,38 @@ def main() -> None:
             )
             _atomic_torch_save(graph, output_path)
             saved += 1
-            manifest.update({"saved": saved, "resumed_valid": resumed})
+            manifest.update(
+                {
+                    "saved": saved,
+                    "resumed_valid": resumed,
+                    "attention_cache_saved": cache_saved,
+                    "attention_cache_reused": cache_reused,
+                }
+            )
             _atomic_json_dump(manifest, manifest_path)
+            if attention_manifest_path is not None:
+                _atomic_json_dump(
+                    {
+                        "state": "in_progress",
+                        "attention_cache_dir": str(attention_cache_dir),
+                        "attention_cache_fingerprint": (
+                            attention_cache_fingerprint
+                        ),
+                        "attention_cache_spec": attention_cache_spec,
+                        "matched_samples": len(samples),
+                        "saved": cache_saved,
+                        "reused": cache_reused,
+                    },
+                    attention_manifest_path,
+                )
     except BaseException as error:
         manifest.update(
             {
                 "state": "failed",
                 "saved": saved,
                 "resumed_valid": resumed,
+                "attention_cache_saved": cache_saved,
+                "attention_cache_reused": cache_reused,
                 "failed": 1,
                 "failed_response_id": active_response_id,
                 "error": f"{type(error).__name__}: {error}",
@@ -1130,6 +1859,8 @@ def main() -> None:
                 "state": "complete",
                 "saved": saved,
                 "resumed_valid": resumed,
+                "attention_cache_saved": cache_saved,
+                "attention_cache_reused": cache_reused,
                 "failed": 0,
                 "graph_files": len(actual_names),
                 "graph_files_sha256": graph_hashes,
@@ -1139,12 +1870,33 @@ def main() -> None:
         manifest.pop("failed_response_id", None)
         manifest.pop("error", None)
         _atomic_json_dump(manifest, manifest_path)
+        if attention_manifest_path is not None:
+            cache_names = sorted(
+                path.name
+                for path in attention_cache_dir.glob("attention_*.pt")
+            )
+            _atomic_json_dump(
+                {
+                    "state": "complete",
+                    "attention_cache_dir": str(attention_cache_dir),
+                    "attention_cache_fingerprint": attention_cache_fingerprint,
+                    "attention_cache_spec": attention_cache_spec,
+                    "matched_samples": len(samples),
+                    "cache_files": len(cache_names),
+                    "cache_file_names": cache_names,
+                    "saved": cache_saved,
+                    "reused": cache_reused,
+                },
+                attention_manifest_path,
+            )
     except BaseException as error:
         manifest.update(
             {
                 "state": "failed",
                 "saved": saved,
                 "resumed_valid": resumed,
+                "attention_cache_saved": cache_saved,
+                "attention_cache_reused": cache_reused,
                 "failed": 1,
                 "error": f"{type(error).__name__}: {error}",
             }

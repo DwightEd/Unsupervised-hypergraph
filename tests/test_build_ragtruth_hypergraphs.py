@@ -13,6 +13,7 @@ from build_ragtruth_hypergraphs import (
     ArtifactValidationError,
     OriginalHypergraphCollector,
     extract_original_hypergraph,
+    hypergraph_from_attention_cache,
     labels_from_offsets,
     load_ragtruth_samples,
     tokenize_ragtruth_sample,
@@ -408,6 +409,58 @@ def test_streaming_all_layer_collector_exactly_matches_original_construction():
         actual["num_flattened_attention_heads"]
         == expected["num_flattened_attention_heads"]
     )
+
+
+def test_sparse_attention_cache_rebuilds_without_dense_attention_rows():
+    attention, tau = _small_all_layer_attention()
+    token_ids = torch.tensor([10, 11, 12, 13, 14])
+    y_token = torch.tensor([0.0, 0.0, 1.0, 0.0, 1.0])
+    collector = OriginalHypergraphCollector(
+        response_idx=2,
+        token_ids=token_ids,
+        y_token=y_token,
+        num_layers=attention.size(0),
+        heads_per_layer=attention.size(1),
+        tau=tau,
+        cache_dtype=torch.float32,
+        cache_floor=tau,
+    )
+    for layer_index in range(attention.size(0)):
+        collector.consume_layer(
+            layer_index,
+            attention[layer_index].unsqueeze(0),
+        )
+    cache = {
+        **collector.attention_cache(),
+        "response_idx": 2,
+        "token_ids": token_ids,
+        "y_token": y_token,
+        "num_attention_layers": attention.size(0),
+        "num_attention_heads": attention.size(1),
+    }
+
+    rebuilt = hypergraph_from_attention_cache(cache, tau=tau)
+    direct = collector.finalize()
+
+    assert "response_attention" not in cache
+    assert cache["response_row_ptr"].ndim == 1
+    for key in (
+        "x",
+        "he_incidence_index",
+        "he_attr",
+        "he_mark",
+        "he_member_counts",
+    ):
+        assert torch.equal(rebuilt[key], direct[key]), key
+
+
+def test_sparse_attention_cache_rejects_tau_below_saved_floor():
+    cache = {
+        "attention_floor": 0.01,
+    }
+
+    with pytest.raises(ArtifactValidationError, match="below cached"):
+        hypergraph_from_attention_cache(cache, tau=0.005)
 
 
 def test_full_forward_hooks_consume_all_attentions_and_are_removed():

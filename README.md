@@ -21,6 +21,15 @@ then each head independently creates response-centered hyperedges from
 `attention > tau`. It does not select one layer, average heads, apply top-k, or
 truncate the prompt/response.
 
+The extractor can persist one reusable attention cache per response. Each
+cache stores every layer/head diagonal plus a sparse CSR representation of
+response-query attention above a recorded floor. It does not store redundant
+prompt-to-prompt squares or dense near-zero entries. A later graph rebuild
+loads these `.pt` files and does not run teacher forcing again, provided its
+`tau` is not below the saved floor. Cache provenance is fingerprinted from the
+dataset, observer, tokenizer, full-context policy, forward/cache dtype, and
+floor, but is independent of the detector loss.
+
 ## What changed
 
 The supervised response-token BCE and label-selected checkpoint are replaced
@@ -116,6 +125,8 @@ validation and then fit. The selected source is recorded in `config.json`.
 
 Outputs:
 
+- `outputs/attention_cache/.../{train,test}/attention_*.pt`: project-local,
+  reusable per-response attention caches;
 - `model.pt`: original HyperCHARM weights, fixed reference, normalization, and
   label-free training history;
 - `config.json`: model/objective configuration and fixed thresholds;
