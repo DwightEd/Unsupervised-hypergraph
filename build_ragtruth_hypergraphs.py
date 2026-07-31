@@ -282,6 +282,7 @@ class OriginalHypergraphCollector:
         tau: float,
         cache_dtype: torch.dtype | None = None,
         cache_floor: float | None = None,
+        build_graph: bool = True,
     ) -> None:
         if num_layers <= 0 or heads_per_layer <= 0:
             raise ValueError("the observer must expose positive layer/head counts")
@@ -296,6 +297,7 @@ class OriginalHypergraphCollector:
         self.tau = float(tau)
         self.cache_dtype = cache_dtype
         self.cache_floor = cache_floor
+        self.build_graph = bool(build_graph)
         if self.cache_dtype is not None:
             if self.cache_floor is None or self.cache_floor <= 0:
                 raise ValueError(
@@ -304,9 +306,13 @@ class OriginalHypergraphCollector:
             if self.tau < self.cache_floor:
                 raise ValueError("tau must be greater than or equal to cache_floor")
         self.sequence_length = int(self.token_ids.numel())
-        self.node_features = torch.empty(
-            (self.sequence_length, self.total_heads),
-            dtype=torch.float32,
+        self.node_features = (
+            torch.empty(
+                (self.sequence_length, self.total_heads),
+                dtype=torch.float32,
+            )
+            if self.build_graph
+            else None
         )
         self.incidence_nodes: list[torch.Tensor] = []
         self.incidence_edges: list[torch.Tensor] = []
@@ -400,15 +406,41 @@ class OriginalHypergraphCollector:
             dtype=torch.float32,
         )
         response_attention = response_attention.detach().to(device="cpu")
-        diagonal = diagonal_by_head.transpose(0, 1).clamp(0.0, 1.0)
         feature_start = layer_index * self.heads_per_layer
-        self.node_features[
-            :, feature_start : feature_start + self.heads_per_layer
-        ] = diagonal
+        if self.build_graph:
+            diagonal = diagonal_by_head.transpose(0, 1).clamp(0.0, 1.0)
+            self.node_features[
+                :, feature_start : feature_start + self.heads_per_layer
+            ] = diagonal
         if self.cache_dtype is not None:
             self.cached_diagonals.append(
                 diagonal_by_head.to(dtype=self.cache_dtype)
             )
+        if self.cache_dtype is not None and not self.build_graph:
+            response_length = self.sequence_length - self.response_idx
+            centers = torch.arange(
+                self.response_idx,
+                self.sequence_length,
+            ).reshape(1, response_length, 1)
+            columns = torch.arange(self.sequence_length).reshape(1, 1, -1)
+            cache_mask = (
+                (response_attention > self.cache_floor)
+                & (columns < centers)
+            )
+            row_counts = cache_mask.sum(dim=-1).reshape(-1).to(torch.int64)
+            cumulative_counts = row_counts.cumsum(dim=0) + self.cached_nnz
+            self.cached_row_ptr.extend(cumulative_counts.tolist())
+            nonzero = cache_mask.nonzero(as_tuple=False)
+            if nonzero.numel():
+                self.cached_column_indices.append(
+                    nonzero[:, 2].to(torch.int32)
+                )
+                self.cached_values.append(
+                    response_attention[cache_mask].to(self.cache_dtype)
+                )
+            self.cached_nnz += int(row_counts.sum().item())
+            self.layers_seen.append(layer_index)
+            return
 
         for local_head in range(self.heads_per_layer):
             global_head = feature_start + local_head
@@ -599,6 +631,10 @@ class OriginalHypergraphCollector:
         }
 
     def finalize(self) -> dict[str, Any]:
+        if not self.build_graph:
+            raise RuntimeError(
+                "graph construction was disabled for this attention collector"
+            )
         expected_layers = list(range(self.num_layers))
         if self.layers_seen != expected_layers:
             raise AttentionCaptureError(
@@ -647,7 +683,7 @@ def extract_original_hypergraph(
     tau: float,
     attention_cache_dtype: torch.dtype | None = None,
     attention_cache_floor: float | None = None,
-) -> dict[str, Any] | tuple[dict[str, Any], dict[str, Any]]:
+) -> dict[str, Any]:
     """Run one full forward while compacting every layer/head immediately."""
 
     backbone = getattr(model, "model", None)
@@ -680,6 +716,7 @@ def extract_original_hypergraph(
         tau=tau,
         cache_dtype=attention_cache_dtype,
         cache_floor=attention_cache_floor,
+        build_graph=attention_cache_dtype is None,
     )
     handles: list[Any] = []
 
@@ -729,10 +766,9 @@ def extract_original_hypergraph(
         for handle in handles:
             handle.remove()
 
-    graph = collector.finalize()
-    if attention_cache_dtype is None:
-        return graph
-    return graph, collector.attention_cache()
+    if attention_cache_dtype is not None:
+        return collector.attention_cache()
+    return collector.finalize()
 
 
 def validate_graph_artifact(
@@ -1430,8 +1466,13 @@ def build_sample_hypergraph(
     device: torch.device,
     tau: float,
     extraction_fingerprint: str,
+    pretokenized: tuple[torch.Tensor, int, torch.Tensor] | None = None,
 ) -> dict[str, Any]:
-    input_ids, response_idx, token_labels = tokenize_ragtruth_sample(tokenizer, sample)
+    input_ids, response_idx, token_labels = (
+        pretokenized
+        if pretokenized is not None
+        else tokenize_ragtruth_sample(tokenizer, sample)
+    )
     validate_context_length(model, input_ids.numel())
     model_input = input_ids.unsqueeze(0).to(device)
     attention_mask = torch.ones_like(model_input)
@@ -1471,12 +1512,14 @@ def build_sample_hypergraph_with_attention_cache(
     attention_cache_floor: float,
     expected_layers: int,
     expected_heads: int,
+    pretokenized: tuple[torch.Tensor, int, torch.Tensor] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Load cached attention or create it once, then build the hypergraph."""
 
-    input_ids, response_idx, token_labels = tokenize_ragtruth_sample(
-        tokenizer,
-        sample,
+    input_ids, response_idx, token_labels = (
+        pretokenized
+        if pretokenized is not None
+        else tokenize_ragtruth_sample(tokenizer, sample)
     )
     validate_context_length(model, input_ids.numel())
     cache_hit = attention_cache_path.is_file()
@@ -1505,7 +1548,7 @@ def build_sample_hypergraph_with_attention_cache(
     else:
         model_input = input_ids.unsqueeze(0).to(device)
         attention_mask = torch.ones_like(model_input)
-        extracted = extract_original_hypergraph(
+        compact_attention = extract_original_hypergraph(
             model,
             input_ids=model_input,
             attention_mask=attention_mask,
@@ -1516,7 +1559,6 @@ def build_sample_hypergraph_with_attention_cache(
             attention_cache_dtype=attention_cache_dtype,
             attention_cache_floor=attention_cache_floor,
         )
-        graph, compact_attention = extracted
         cache = _attention_cache_payload(
             compact_attention,
             sample,
@@ -1757,6 +1799,11 @@ def main() -> None:
                     device=device,
                     tau=args.tau,
                     extraction_fingerprint=extraction_fingerprint,
+                    pretokenized=(
+                        expected_token_ids,
+                        expected_response_idx,
+                        expected_y_token,
+                    ),
                 )
             else:
                 attention_cache_path = (
@@ -1775,6 +1822,11 @@ def main() -> None:
                     attention_cache_floor=attention_cache_floor,
                     expected_layers=expected_layers,
                     expected_heads=expected_heads,
+                    pretokenized=(
+                        expected_token_ids,
+                        expected_response_idx,
+                        expected_y_token,
+                    ),
                 )
                 if cache_hit:
                     cache_reused += 1

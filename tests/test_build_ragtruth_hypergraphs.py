@@ -173,6 +173,183 @@ def _small_all_layer_attention():
     return attention, tau
 
 
+def _original_reference_attention_cache(
+    attention,
+    *,
+    response_idx,
+    floor,
+    dtype,
+):
+    attention = attention.float()
+    row_ptr = [0]
+    column_indices = []
+    values = []
+    nnz = 0
+    for layer_attention in attention:
+        for head_attention in layer_attention:
+            for center in range(response_idx, attention.size(2)):
+                selected = torch.nonzero(
+                    head_attention[center, :center] > floor,
+                    as_tuple=False,
+                ).flatten()
+                if selected.numel():
+                    column_indices.append(selected.to(torch.int32))
+                    values.append(head_attention[center, selected].to(dtype))
+                    nnz += int(selected.numel())
+                row_ptr.append(nnz)
+    return {
+        "attention_diagonal": attention.diagonal(
+            dim1=-2,
+            dim2=-1,
+        ).to(dtype),
+        "response_row_ptr": torch.tensor(row_ptr, dtype=torch.int64),
+        "response_column_indices": (
+            torch.cat(column_indices)
+            if column_indices
+            else torch.zeros(0, dtype=torch.int32)
+        ),
+        "response_values": (
+            torch.cat(values)
+            if values
+            else torch.zeros(0, dtype=dtype)
+        ),
+        "attention_floor": float(floor),
+    }
+
+
+def _dense_attention_replay_from_cache(
+    cache,
+    *,
+    num_layers,
+    heads_per_layer,
+    sequence_length,
+    response_idx,
+):
+    attention = torch.zeros(
+        num_layers,
+        heads_per_layer,
+        sequence_length,
+        sequence_length,
+        dtype=torch.float32,
+    )
+    diagonal = cache["attention_diagonal"].to(torch.float32)
+    token_indices = torch.arange(sequence_length)
+    attention[:, :, token_indices, token_indices] = diagonal
+    row_ptr = cache["response_row_ptr"]
+    columns = cache["response_column_indices"].to(torch.long)
+    values = cache["response_values"].to(torch.float32)
+    response_length = sequence_length - response_idx
+    rows_per_layer = heads_per_layer * response_length
+    for row_index in range(num_layers * rows_per_layer):
+        start = int(row_ptr[row_index])
+        end = int(row_ptr[row_index + 1])
+        layer_index = row_index // rows_per_layer
+        layer_row = row_index % rows_per_layer
+        head_index = layer_row // response_length
+        center = response_idx + layer_row % response_length
+        attention[
+            layer_index,
+            head_index,
+            center,
+            columns[start:end],
+        ] = values[start:end]
+    return attention
+
+
+class _FakeSelfAttention(torch.nn.Module):
+    def __init__(self, attention):
+        super().__init__()
+        self.attention = attention
+
+    def forward(self, hidden_states, output_attentions=False, **kwargs):
+        del kwargs
+        weights = self.attention.unsqueeze(0) if output_attentions else None
+        return hidden_states, weights, None
+
+
+class _FakeDecoderLayer(torch.nn.Module):
+    def __init__(self, attention):
+        super().__init__()
+        self.self_attn = _FakeSelfAttention(attention)
+
+    def forward(self, hidden_states, output_attentions=False, **kwargs):
+        hidden_states, weights, _ = self.self_attn(
+            hidden_states,
+            output_attentions=output_attentions,
+            **kwargs,
+        )
+        return (hidden_states, weights) if output_attentions else (hidden_states,)
+
+
+class _FakeBackbone(torch.nn.Module):
+    def __init__(self, attention):
+        super().__init__()
+        self.layers = torch.nn.ModuleList(
+            [_FakeDecoderLayer(layer_attention) for layer_attention in attention]
+        )
+
+    def forward(
+        self,
+        input_ids,
+        attention_mask,
+        output_attentions,
+        use_cache,
+        return_dict,
+    ):
+        del attention_mask, use_cache, return_dict
+        hidden_states = input_ids.float().unsqueeze(-1)
+        returned_attentions = []
+        for layer in self.layers:
+            layer_output = layer(
+                hidden_states,
+                output_attentions=output_attentions,
+            )
+            hidden_states = layer_output[0]
+            if output_attentions:
+                returned_attentions.append(layer_output[1])
+        return SimpleNamespace(
+            last_hidden_state=hidden_states,
+            attentions=tuple(returned_attentions),
+        )
+
+
+class _FakeObserver(torch.nn.Module):
+    def __init__(self, attention):
+        super().__init__()
+        self.config = SimpleNamespace(
+            num_hidden_layers=attention.size(0),
+            num_attention_heads=attention.size(1),
+            max_position_embeddings=64,
+            _attn_implementation="eager",
+        )
+        self.model = _FakeBackbone(attention)
+
+
+class _CountingTokenizer:
+    is_fast = True
+
+    def __init__(self):
+        self.calls = 0
+
+    def apply_chat_template(self, messages, **kwargs):
+        del messages, kwargs
+        return "<p/>"
+
+    def __call__(self, text, **kwargs):
+        del text, kwargs
+        self.calls += 1
+        return {
+            "input_ids": [10, 11, 12, 13, 14],
+            "offset_mapping": [
+                (0, 2),
+                (2, 4),
+                (4, 6),
+                (6, 8),
+                (8, 10),
+            ],
+        }
+
+
 def _valid_graph_artifact():
     return {
         "response_idx": 2,
@@ -461,6 +638,140 @@ def test_sparse_attention_cache_rejects_tau_below_saved_floor():
 
     with pytest.raises(ArtifactValidationError, match="below cached"):
         hypergraph_from_attention_cache(cache, tau=0.005)
+
+
+def test_cold_attention_cache_constructs_only_the_persisted_final_graph(
+    tmp_path,
+    monkeypatch,
+):
+    attention, tau = _small_all_layer_attention()
+    tokenizer = _CountingTokenizer()
+    sample = {
+        "id": "r1",
+        "source_id": "s1",
+        "model": "llama-2-7b-chat",
+        "split": "train",
+        "task_type": "QA",
+        "quality": "good",
+        "prompt": "question",
+        "response": "abcdef",
+        "labels": [{"start": 2, "end": 4}],
+    }
+    expected_token_ids, expected_response_idx, expected_y_token = (
+        tokenize_ragtruth_sample(tokenizer, sample)
+    )
+    expected_cache = _original_reference_attention_cache(
+        attention,
+        response_idx=expected_response_idx,
+        floor=tau,
+        dtype=torch.float16,
+    )
+    expected_graph = _original_reference_graph(
+        _dense_attention_replay_from_cache(
+            expected_cache,
+            num_layers=attention.size(0),
+            heads_per_layer=attention.size(1),
+            sequence_length=attention.size(2),
+            response_idx=expected_response_idx,
+        ),
+        response_idx=expected_response_idx,
+        token_ids=expected_token_ids,
+        y_token=expected_y_token,
+        tau=tau,
+    )
+    cache_path = tmp_path / "attention_r1.pt"
+    finalize_calls = 0
+    original_finalize = OriginalHypergraphCollector.finalize
+
+    def counted_finalize(collector):
+        nonlocal finalize_calls
+        finalize_calls += 1
+        return original_finalize(collector)
+
+    monkeypatch.setattr(
+        OriginalHypergraphCollector,
+        "finalize",
+        counted_finalize,
+    )
+
+    graph, cache_hit = (
+        ragtruth_builder.build_sample_hypergraph_with_attention_cache(
+            _FakeObserver(attention),
+            tokenizer,
+            sample,
+            device=torch.device("cpu"),
+            tau=tau,
+            extraction_fingerprint="graph-fingerprint",
+            attention_cache_path=cache_path,
+            attention_cache_fingerprint="cache-fingerprint",
+            attention_cache_dtype=torch.float16,
+            attention_cache_floor=tau,
+            expected_layers=attention.size(0),
+            expected_heads=attention.size(1),
+        )
+    )
+    cache = torch.load(cache_path, map_location="cpu", weights_only=True)
+
+    assert cache_hit is False
+    assert finalize_calls == 1
+    for key, expected in expected_cache.items():
+        if torch.is_tensor(expected):
+            assert torch.equal(cache[key], expected), key
+        else:
+            assert cache[key] == expected, key
+    for key in (
+        "x",
+        "he_incidence_index",
+        "he_attr",
+        "he_mark",
+        "he_member_counts",
+    ):
+        assert torch.equal(graph[key], expected_graph[key]), key
+
+
+def test_cold_attention_cache_reuses_pretokenized_sample(tmp_path):
+    attention, tau = _small_all_layer_attention()
+    tokenizer = _CountingTokenizer()
+    tokenized = (
+        torch.tensor([10, 11, 12, 13, 14]),
+        2,
+        torch.tensor([0.0, 0.0, 0.0, 1.0, 0.0]),
+    )
+    sample = {
+        "id": "r1",
+        "source_id": "s1",
+        "model": "llama-2-7b-chat",
+        "split": "train",
+        "task_type": "QA",
+        "quality": "good",
+        "prompt": "question",
+        "response": "abcdef",
+        "labels": [{"start": 2, "end": 4}],
+    }
+
+    graph, cache_hit = (
+        ragtruth_builder.build_sample_hypergraph_with_attention_cache(
+            _FakeObserver(attention),
+            tokenizer,
+            sample,
+            device=torch.device("cpu"),
+            tau=tau,
+            extraction_fingerprint="graph-fingerprint",
+            attention_cache_path=tmp_path / "attention_r1.pt",
+            attention_cache_fingerprint="cache-fingerprint",
+            attention_cache_dtype=torch.float32,
+            attention_cache_floor=tau,
+            expected_layers=attention.size(0),
+            expected_heads=attention.size(1),
+            pretokenized=tokenized,
+        )
+    )
+
+    assert cache_hit is False
+    assert tokenizer.calls == 0
+    assert torch.equal(graph["token_ids"], tokenized[0])
+    assert graph["response_idx"] == tokenized[1]
+    assert torch.equal(graph["y_token"], tokenized[2])
 
 
 def test_full_forward_hooks_consume_all_attentions_and_are_removed():
