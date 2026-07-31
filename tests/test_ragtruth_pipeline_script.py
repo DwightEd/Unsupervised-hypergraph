@@ -1,6 +1,17 @@
 from pathlib import Path
 
 
+def test_repository_ignores_jupyter_checkpoint_directories():
+    project_dir = Path(__file__).resolve().parents[1]
+    ignore_patterns = {
+        line.strip()
+        for line in (project_dir / ".gitignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+
+    assert ".ipynb_checkpoints/" in ignore_patterns
+
+
 def test_pipeline_builds_train_and_test_graphs_before_training_detector():
     project_dir = Path(__file__).resolve().parents[1]
     script = (project_dir / "run_ragtruth_train_test.sh").read_text(encoding="utf-8")
