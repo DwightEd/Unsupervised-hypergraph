@@ -148,6 +148,59 @@ These AUROC/AUPR values are additional ranking metrics over RAGTruth's released
 human span labels. They are not presented as directly comparable to the
 official repository's case-level precision/recall/F1 baseline.
 
+## Run extraction and training as independent stages
+
+`run_ragtruth_train_test.sh` is the all-stage wrapper. It runs
+`run_ragtruth_extract_validate.sh` first and
+`run_ragtruth_train_evaluate.sh` second. The two stage scripts can also be
+launched independently.
+
+To rebuild a new graph directory from an existing full-context attention
+cache, pass both absolute roots explicitly. `HG_ROOT` must be new and empty;
+`ATTENTION_CACHE_ROOT` must contain the compatible `train/` and `test/`
+attention caches:
+
+```bash
+ATTENTION_CACHE_ROOT=/absolute/path/to/full_context_attention_cache \
+HG_ROOT=/absolute/path/to/new_empty_hypergraph_root \
+RESUME_EXTRACTION=0 \
+PYTHON_BIN="$(command -v python)" \
+CUDA_VISIBLE_DEVICES=0 \
+nohup bash ./run_ragtruth_extract_validate.sh \
+> extract_validate_from_cache.log 2>&1 & echo $!
+```
+
+If that graph rebuild is interrupted, reuse the same two roots and opt in to
+validated graph resume:
+
+```bash
+ATTENTION_CACHE_ROOT=/absolute/path/to/full_context_attention_cache \
+HG_ROOT=/absolute/path/to/new_empty_hypergraph_root \
+RESUME_EXTRACTION=1 \
+PYTHON_BIN="$(command -v python)" \
+CUDA_VISIBLE_DEVICES=0 \
+nohup bash ./run_ragtruth_extract_validate.sh \
+> extract_validate_resume.log 2>&1 & echo $!
+```
+
+After both split manifests and validation reports are complete, train and
+evaluate without invoking extraction again:
+
+```bash
+HG_ROOT=/absolute/path/to/new_empty_hypergraph_root \
+RUN_ROOT=/absolute/path/to/new_empty_training_run_root \
+PYTHON_BIN="$(command -v python)" \
+CUDA_VISIBLE_DEVICES=0 \
+nohup bash ./run_ragtruth_train_evaluate.sh \
+> train_evaluate.log 2>&1 & echo $!
+```
+
+Cache reuse is fail-closed: every loaded cache is checked against the current
+dataset, observer, tokenizer, full-context policy, dtype, floor, split, token
+IDs, labels, and layer/head dimensions. `RESUME_EXTRACTION=1` controls reuse of
+already-built graph files; cache reuse is controlled by the explicit
+`ATTENTION_CACHE_ROOT`.
+
 ## Resume only an interrupted extraction
 
 The fresh launcher prints its exact attention-cache, hypergraph, and run tags
