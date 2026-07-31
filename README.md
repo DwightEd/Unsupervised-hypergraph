@@ -84,6 +84,28 @@ pip install -r requirements-ragtruth.txt
 `torch-geometric` is required because the unchanged original HyperCHARM class
 inherits its `MessagePassing` base.
 
+## Fresh end-to-end run
+
+For a completely new RAGTruth run, use `run_fresh_ragtruth_train_test.sh`.
+It creates unique Git/UTC/process-tagged attention-cache, hypergraph, and
+training/evaluation directories, then invokes the complete extraction,
+validation, label-free training, held-out prediction, and post-hoc evaluation
+pipeline:
+
+```bash
+LOG_FILE="$(mktemp "$PWD/run_full_unsupervised_$(date -u +%Y%m%dT%H%M%SZ)_XXXXXXXX.log")"
+PYTHON_BIN="$(command -v python)" CUDA_VISIBLE_DEVICES=0 \
+  nohup bash ./run_fresh_ragtruth_train_test.sh \
+  > "$LOG_FILE" 2>&1 &
+RUN_PID=$!
+printf 'PID=%s\nLOG=%s\n' "$RUN_PID" "$LOG_FILE"
+printf 'FOLLOW: tail -n 200 -F %q\n' "$LOG_FILE"
+```
+
+The PID printed by the shell only confirms that a background process was
+created. Check the printed `LOG=` path; a real run has started when it prints
+`Extracting train hypergraphs`.
+
 ## Train and predict
 
 The formal RAGTruth run first requires a complete `manifest.json` and a passing

@@ -29,24 +29,45 @@ Later runs can rebuild hypergraphs with a new `EXTRACTION_TAG` or a different
 
 ## Run
 
-```bash
-cd /share/home/tm902089733300000/a903202310/lys/research/Unsupervised-hypergraph
-git pull --ff-only origin main
-PYTHON_BIN="$(command -v python)" CUDA_VISIBLE_DEVICES=0 \
-  nohup bash ./run_ragtruth_train_test.sh > run_full_unsupervised.log 2>&1 & echo $!
-```
-
-Follow the single log:
+Use the fresh launcher for a new end-to-end experiment. It creates a unique
+UTC/Git/process-tagged attention cache, hypergraph extraction, and
+training/evaluation directory, then delegates to
+`run_ragtruth_train_test.sh`. No old attention or graph artifact is reused.
 
 ```bash
-tail -f /share/home/tm902089733300000/a903202310/lys/research/Unsupervised-hypergraph/run_full_unsupervised.log
+(
+  set -euo pipefail
+  cd /share/home/tm902089733300000/a903202310/lys/research/Unsupervised-hypergraph
+  git pull --ff-only origin main
+  LOG_FILE="$(mktemp "$PWD/run_full_unsupervised_$(date -u +%Y%m%dT%H%M%SZ)_XXXXXXXX.log")"
+  PYTHON_BIN="$(command -v python)" CUDA_VISIBLE_DEVICES=0 \
+  nohup bash ./run_fresh_ragtruth_train_test.sh \
+  > "$LOG_FILE" 2>&1 &
+  RUN_PID=$!
+  printf 'PID=%s\nLOG=%s\n' "$RUN_PID" "$LOG_FILE"
+  printf 'FOLLOW: tail -n 200 -F %q\n' "$LOG_FILE"
+)
 ```
+
+To follow progress, copy the exact command printed after `FOLLOW:`.
+
+The printed number is only the background PID. The run has started
+successfully only when the log reaches `Extracting train hypergraphs`.
+Jupyter `.ipynb_checkpoints/` directories and `*.log` files are ignored by
+Git and do not trip the clean-tree guard.
+
+A fresh run intentionally creates another full attention cache and can consume
+substantial disk space. Use the documented resume or cache-rebuild paths when
+fresh teacher forcing is not required.
 
 ## What the script guarantees
 
-The default `EXTRACTION_TAG` contains the checked-out Git commit. Therefore a
-new code revision has a new output directory. A non-empty train/test graph
-directory aborts the default run; old caches are never silently skipped.
+`run_fresh_ragtruth_train_test.sh` combines the checked-out Git commit, a UTC
+timestamp, and its shell process ID into a fresh run ID. It derives new
+`ATTENTION_CACHE_TAG`, `EXTRACTION_TAG`, and `RUN_TAG` values, clears inherited
+artifact-path overrides, forces `RESUME_EXTRACTION=0`, and then executes the
+complete pipeline. A non-empty train/test graph directory still aborts rather
+than mixing artifacts.
 
 For every official `quality == "good"` response matching the requested split,
 generator, and task, the extractor:
@@ -126,12 +147,20 @@ official repository's case-level precision/recall/F1 baseline.
 
 ## Resume only an interrupted extraction
 
-The default is a fresh extraction. The following command is valid only when
-the interruption happened during train/test graph extraction and `RUN_ROOT`
-still contains no training output:
+The fresh launcher prints its exact attention-cache, hypergraph, and run tags
+at the top of the log. The following form is valid only when the interruption
+happened during train/test graph extraction and that `RUN_ROOT` still contains
+no training output. Copy the three exact tag values from the failed log:
 
 ```bash
-RESUME_EXTRACTION=1 CUDA_VISIBLE_DEVICES=0 nohup bash ./run_ragtruth_train_test.sh > run_full_unsupervised_resume.log 2>&1 & echo $!
+ATTENTION_CACHE_TAG=<printed-attention-cache-tag> \
+EXTRACTION_TAG=<printed-hypergraph-tag> \
+RUN_TAG=<printed-training-eval-tag> \
+RESUME_EXTRACTION=1 \
+PYTHON_BIN="$(command -v python)" \
+CUDA_VISIBLE_DEVICES=0 \
+nohup bash ./run_ragtruth_train_test.sh \
+> run_full_unsupervised_resume.log 2>&1 & echo $!
 ```
 
 Resume is not a filename-only skip: every existing graph must match the current

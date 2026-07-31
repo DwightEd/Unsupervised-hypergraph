@@ -12,6 +12,52 @@ def test_repository_ignores_jupyter_checkpoint_directories():
     assert ".ipynb_checkpoints/" in ignore_patterns
 
 
+def test_fresh_launcher_forces_new_attention_graph_and_training_artifacts():
+    project_dir = Path(__file__).resolve().parents[1]
+    script = (project_dir / "run_fresh_ragtruth_train_test.sh").read_text(
+        encoding="utf-8"
+    )
+
+    assert "set -euo pipefail" in script
+    assert "FRESH_RUN_ID" in script
+    assert "date -u" in script
+    assert "GIT_REV" in script
+    assert "BASHPID" in script
+    assert 'FRESH_RUN_ID="${GIT_REV}_${UTC_STAMP}_p${BASHPID}"' in script
+    assert 'ATTENTION_CACHE_TAG="fresh_attention_${FRESH_RUN_ID}"' in script
+    assert 'EXTRACTION_TAG="fresh_hypergraphs_${FRESH_RUN_ID}"' in script
+    assert 'RUN_TAG="fresh_unsupervised_${FRESH_RUN_ID}_seed42"' in script
+    assert "export ATTENTION_CACHE_TAG EXTRACTION_TAG RUN_TAG" in script
+    assert "export RESUME_EXTRACTION=0" in script
+    assert (
+        "unset ATTENTION_CACHE_ROOT HG_ROOT RUN_ROOT LOG_ROOT METRICS_PATH REPORT_PATH"
+        in script
+    )
+    assert 'exec bash "$SCRIPT_DIR/run_ragtruth_train_test.sh"' in script
+    assert "git pull" not in script
+
+
+def test_remote_first_run_uses_the_fresh_end_to_end_launcher():
+    project_dir = Path(__file__).resolve().parents[1]
+    instructions = (project_dir / "REMOTE_RUN_RAGTRUTH.md").read_text(
+        encoding="utf-8"
+    )
+
+    fail_fast = instructions.index("set -euo pipefail")
+    pull = instructions.index("git pull --ff-only origin main")
+    launch = instructions.index("nohup bash ./run_fresh_ragtruth_train_test.sh")
+
+    assert fail_fast < pull < launch
+    assert (
+        'LOG_FILE="$(mktemp "$PWD/run_full_unsupervised_'
+        '$(date -u +%Y%m%dT%H%M%SZ)_XXXXXXXX.log")"'
+        in instructions
+    )
+    assert '> "$LOG_FILE" 2>&1 &' in instructions
+    assert "FOLLOW: tail -n 200 -F" in instructions
+    assert "> run_full_unsupervised.log" not in instructions
+
+
 def test_pipeline_builds_train_and_test_graphs_before_training_detector():
     project_dir = Path(__file__).resolve().parents[1]
     script = (project_dir / "run_ragtruth_train_test.sh").read_text(encoding="utf-8")
