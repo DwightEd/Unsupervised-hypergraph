@@ -42,6 +42,40 @@ class HypergraphData:
         )
 
 
+@dataclass
+class DisjointHypergraphBatch:
+    """A disjoint union of graphs with explicit graph/response boundaries."""
+
+    x: torch.Tensor
+    he_index: torch.Tensor
+    he_attr: torch.Tensor
+    he_mark: torch.Tensor
+    he_count: torch.Tensor
+    node_ptr: torch.Tensor
+    edge_ptr: torch.Tensor
+    response_starts: torch.Tensor
+    node_graph: torch.Tensor
+    edge_graph: torch.Tensor
+
+    @property
+    def num_graphs(self) -> int:
+        return int(self.response_starts.numel())
+
+    def to(self, device: torch.device | str) -> "DisjointHypergraphBatch":
+        return DisjointHypergraphBatch(
+            x=self.x.to(device),
+            he_index=self.he_index.to(device),
+            he_attr=self.he_attr.to(device),
+            he_mark=self.he_mark.to(device),
+            he_count=self.he_count.to(device),
+            node_ptr=self.node_ptr.to(device),
+            edge_ptr=self.edge_ptr.to(device),
+            response_starts=self.response_starts.to(device),
+            node_graph=self.node_graph.to(device),
+            edge_graph=self.edge_graph.to(device),
+        )
+
+
 @dataclass(frozen=True)
 class ReferenceDistribution:
     """Fixed robust center and per-dimension scale for one-class scoring."""
@@ -218,6 +252,61 @@ def prepare_graph(model: nn.Module, graph: Any) -> HypergraphData:
         he_mark=marks,
         he_count=counts,
         response_idx=response_idx,
+    )
+
+
+def collate_hypergraphs(
+    model: nn.Module,
+    graphs: list[Any],
+) -> DisjointHypergraphBatch:
+    """Concatenate graphs after offsetting node and hyperedge identifiers."""
+
+    if not graphs:
+        raise ValueError("at least one graph is required for collation")
+    prepared = [
+        graph if isinstance(graph, HypergraphData) else prepare_graph(model, graph)
+        for graph in graphs
+    ]
+    device = prepared[0].x.device
+    if any(graph.x.device != device for graph in prepared):
+        raise ValueError("all graphs must be on the same device")
+
+    node_sizes = torch.tensor(
+        [graph.x.size(0) for graph in prepared],
+        dtype=torch.long,
+        device=device,
+    )
+    edge_sizes = torch.tensor(
+        [graph.he_attr.size(0) for graph in prepared],
+        dtype=torch.long,
+        device=device,
+    )
+    node_ptr = torch.cat([node_sizes.new_zeros(1), node_sizes.cumsum(0)])
+    edge_ptr = torch.cat([edge_sizes.new_zeros(1), edge_sizes.cumsum(0)])
+    incidence_parts: list[torch.Tensor] = []
+    for index, graph in enumerate(prepared):
+        incidence = graph.he_index.clone()
+        incidence[0] += node_ptr[index]
+        incidence[1] += edge_ptr[index]
+        incidence_parts.append(incidence)
+
+    response_starts = node_ptr[:-1] + torch.tensor(
+        [graph.response_idx for graph in prepared],
+        dtype=torch.long,
+        device=device,
+    )
+    graph_ids = torch.arange(len(prepared), dtype=torch.long, device=device)
+    return DisjointHypergraphBatch(
+        x=torch.cat([graph.x for graph in prepared]),
+        he_index=torch.cat(incidence_parts, dim=1),
+        he_attr=torch.cat([graph.he_attr for graph in prepared]),
+        he_mark=torch.cat([graph.he_mark for graph in prepared]),
+        he_count=torch.cat([graph.he_count for graph in prepared]),
+        node_ptr=node_ptr,
+        edge_ptr=edge_ptr,
+        response_starts=response_starts,
+        node_graph=torch.repeat_interleave(graph_ids, node_sizes),
+        edge_graph=torch.repeat_interleave(graph_ids, edge_sizes),
     )
 
 
@@ -472,6 +561,40 @@ def corrupt_hypergraph(
     return corrupted, corruption_mask, influence_mask
 
 
+def corrupt_hypergraphs(
+    graphs: list[HypergraphData],
+    *,
+    corruption_ratio: float = 0.15,
+    feature_noise_scale: float = 0.10,
+    incidence_swap_ratio: float = 0.25,
+    generators: list[torch.Generator | None] | None = None,
+) -> tuple[list[HypergraphData], list[torch.Tensor], list[torch.Tensor]]:
+    """Corrupt graphs independently before they enter a disjoint union."""
+
+    if not graphs:
+        raise ValueError("at least one graph is required for corruption")
+    if generators is None:
+        generators = [None] * len(graphs)
+    if len(generators) != len(graphs):
+        raise ValueError("generators must contain one entry per graph")
+
+    corrupted_graphs: list[HypergraphData] = []
+    corruption_masks: list[torch.Tensor] = []
+    influence_masks: list[torch.Tensor] = []
+    for graph, generator in zip(graphs, generators):
+        corrupted, corruption_mask, influence_mask = corrupt_hypergraph(
+            graph,
+            corruption_ratio=corruption_ratio,
+            feature_noise_scale=feature_noise_scale,
+            incidence_swap_ratio=incidence_swap_ratio,
+            generator=generator,
+        )
+        corrupted_graphs.append(corrupted)
+        corruption_masks.append(corruption_mask)
+        influence_masks.append(influence_mask)
+    return corrupted_graphs, corruption_masks, influence_masks
+
+
 def _trimmed_core_mask(distances: torch.Tensor, contamination: float) -> torch.Tensor:
     if not 0.0 <= contamination < 0.5:
         raise ValueError("contamination must be in [0, 0.5)")
@@ -484,6 +607,135 @@ def _trimmed_core_mask(distances: torch.Tensor, contamination: float) -> torch.T
     mask = torch.zeros_like(distances, dtype=torch.bool)
     mask[kept] = True
     return mask
+
+
+def compute_batched_unsupervised_objective(
+    adapter: HyperCHARMEmbeddingAdapter,
+    graphs: list[Any],
+    reference: ReferenceDistribution,
+    *,
+    contamination: float = 0.10,
+    corruption_ratio: float = 0.15,
+    feature_noise_scale: float = 0.10,
+    incidence_swap_ratio: float = 0.25,
+    ranking_margin: float = 1.0,
+    variance_floor: float = 0.25,
+    weights: LossWeights | None = None,
+    generators: list[torch.Generator | None] | None = None,
+) -> UnsupervisedLoss:
+    """Compute graph-equal losses using two disjoint-union model forwards."""
+
+    if not graphs:
+        raise ValueError("at least one graph is required")
+    if ranking_margin < 0 or variance_floor < 0:
+        raise ValueError("ranking_margin and variance_floor must be non-negative")
+    weights = weights or LossWeights()
+    prepared = [prepare_graph(adapter, graph) for graph in graphs]
+    clean_batch = collate_hypergraphs(adapter, prepared)
+    clean_embedding = adapter(clean_batch)
+    corrupted, corruption_masks, influence_masks = corrupt_hypergraphs(
+        prepared,
+        corruption_ratio=corruption_ratio,
+        feature_noise_scale=feature_noise_scale,
+        incidence_swap_ratio=incidence_swap_ratio,
+        generators=generators,
+    )
+    corrupted_batch = collate_hypergraphs(adapter, corrupted)
+    corrupted_embedding = adapter(corrupted_batch)
+    clean_distance = one_class_distance(clean_embedding, reference)
+    corrupted_distance = one_class_distance(corrupted_embedding, reference)
+    reference_on_device = reference.to(clean_embedding.device)
+    standardized_clean = (
+        clean_embedding - reference_on_device.center
+    ) / reference_on_device.scale
+    standardized_corrupted = (
+        corrupted_embedding - reference_on_device.center
+    ) / reference_on_device.scale
+
+    component_values: dict[str, list[torch.Tensor]] = {
+        "core": [],
+        "ranking": [],
+        "consistency": [],
+        "variance": [],
+    }
+    response_distances: list[torch.Tensor] = []
+    changed_distances: list[torch.Tensor] = []
+    node_start = 0
+    for index, data in enumerate(prepared):
+        node_end = node_start + data.x.size(0)
+        local_clean_distance = clean_distance[node_start:node_end]
+        local_corrupted_distance = corrupted_distance[node_start:node_end]
+        response_distance = local_clean_distance[data.response_idx :]
+        response_distances.append(response_distance)
+        core_mask = _trimmed_core_mask(response_distance, contamination)
+        core_loss = response_distance[core_mask].mean()
+        component_values["core"].append(core_loss)
+
+        corruption_mask = corruption_masks[index]
+        if corruption_mask.any():
+            ranking_loss = F.softplus(
+                ranking_margin
+                + local_clean_distance[corruption_mask].detach()
+                - local_corrupted_distance[corruption_mask]
+            ).mean()
+            changed_distances.append(local_corrupted_distance[corruption_mask])
+        else:
+            ranking_loss = core_loss.new_zeros(())
+        component_values["ranking"].append(ranking_loss)
+
+        stable_mask = torch.zeros(
+            data.x.size(0),
+            dtype=torch.bool,
+            device=data.x.device,
+        )
+        stable_mask[data.response_idx :] = True
+        stable_mask &= ~influence_masks[index]
+        local_standardized_clean = standardized_clean[node_start:node_end]
+        local_standardized_corrupted = standardized_corrupted[node_start:node_end]
+        if stable_mask.any():
+            consistency_loss = F.smooth_l1_loss(
+                local_standardized_corrupted[stable_mask],
+                local_standardized_clean[stable_mask].detach(),
+            )
+        else:
+            consistency_loss = core_loss.new_zeros(())
+        component_values["consistency"].append(consistency_loss)
+
+        core_embedding = local_standardized_clean[data.response_idx :][core_mask]
+        if core_embedding.size(0) >= 2 and variance_floor > 0:
+            dimension_std = core_embedding.std(dim=0, unbiased=False)
+            variance_loss = F.relu(
+                variance_floor - dimension_std
+            ).square().mean()
+        else:
+            variance_loss = core_loss.new_zeros(())
+        component_values["variance"].append(variance_loss)
+        node_start = node_end
+
+    core_loss = torch.stack(component_values["core"]).mean()
+    ranking_loss = torch.stack(component_values["ranking"]).mean()
+    consistency_loss = torch.stack(component_values["consistency"]).mean()
+    variance_loss = torch.stack(component_values["variance"]).mean()
+
+    total = (
+        weights.core * core_loss
+        + weights.ranking * ranking_loss
+        + weights.consistency * consistency_loss
+        + weights.variance * variance_loss
+    )
+    return UnsupervisedLoss(
+        total=total,
+        core=core_loss,
+        ranking=ranking_loss,
+        consistency=consistency_loss,
+        variance=variance_loss,
+        clean_distance=torch.cat(response_distances),
+        corrupted_distance=(
+            torch.cat(changed_distances)
+            if changed_distances
+            else clean_distance.new_zeros(0)
+        ),
+    )
 
 
 def compute_unsupervised_objective(
@@ -500,75 +752,20 @@ def compute_unsupervised_objective(
     weights: LossWeights | None = None,
     generator: torch.Generator | None = None,
 ) -> UnsupervisedLoss:
-    """Compute robust Deep-SVDD plus structure-preserving corruption ranking."""
+    """Compute the batch-size-one form of the unsupervised objective."""
 
-    if ranking_margin < 0 or variance_floor < 0:
-        raise ValueError("ranking_margin and variance_floor must be non-negative")
-    weights = weights or LossWeights()
-    data = prepare_graph(adapter, graph)
-    clean_embedding = adapter(data)
-    clean_distance = one_class_distance(clean_embedding, reference)
-    response_slice = slice(data.response_idx, data.x.size(0))
-    response_distance = clean_distance[response_slice]
-    core_mask = _trimmed_core_mask(response_distance, contamination)
-    core_loss = response_distance[core_mask].mean()
-
-    corrupted_graph, corruption_mask, influence_mask = corrupt_hypergraph(
-        data,
+    return compute_batched_unsupervised_objective(
+        adapter,
+        [graph],
+        reference,
+        contamination=contamination,
         corruption_ratio=corruption_ratio,
         feature_noise_scale=feature_noise_scale,
         incidence_swap_ratio=incidence_swap_ratio,
-        generator=generator,
-    )
-    corrupted_embedding = adapter(corrupted_graph)
-    corrupted_distance = one_class_distance(corrupted_embedding, reference)
-    if corruption_mask.any():
-        ranking_loss = F.softplus(
-            ranking_margin
-            + clean_distance[corruption_mask].detach()
-            - corrupted_distance[corruption_mask]
-        ).mean()
-    else:
-        ranking_loss = core_loss.new_zeros(())
-
-    stable_mask = torch.zeros(data.x.size(0), dtype=torch.bool, device=data.x.device)
-    stable_mask[data.response_idx :] = True
-    stable_mask &= ~influence_mask
-    standardized_clean = (
-        clean_embedding - reference.center.to(clean_embedding.device)
-    ) / reference.scale.to(clean_embedding.device)
-    standardized_corrupted = (
-        corrupted_embedding - reference.center.to(clean_embedding.device)
-    ) / reference.scale.to(clean_embedding.device)
-    if stable_mask.any():
-        consistency_loss = F.smooth_l1_loss(
-            standardized_corrupted[stable_mask],
-            standardized_clean[stable_mask].detach(),
-        )
-    else:
-        consistency_loss = core_loss.new_zeros(())
-
-    core_embedding = standardized_clean[response_slice][core_mask]
-    if core_embedding.size(0) >= 2 and variance_floor > 0:
-        dimension_std = core_embedding.std(dim=0, unbiased=False)
-        variance_loss = F.relu(variance_floor - dimension_std).square().mean()
-    else:
-        variance_loss = core_loss.new_zeros(())
-
-    total = (
-        weights.core * core_loss
-        + weights.ranking * ranking_loss
-        + weights.consistency * consistency_loss
-        + weights.variance * variance_loss
-    )
-    return UnsupervisedLoss(
-        total=total,
-        core=core_loss,
-        ranking=ranking_loss,
-        consistency=consistency_loss,
-        variance=variance_loss,
-        clean_distance=response_distance,
-        corrupted_distance=corrupted_distance[corruption_mask],
+        ranking_margin=ranking_margin,
+        variance_floor=variance_floor,
+        weights=weights,
+        generators=[generator],
     )
 
 

@@ -4,8 +4,12 @@ import torch
 from torch import nn
 
 from unsupervised_hypergraph import (
+    DisjointHypergraphBatch,
     HyperCHARMEmbeddingAdapter,
+    collate_hypergraphs,
     corrupt_hypergraph,
+    corrupt_hypergraphs,
+    compute_batched_unsupervised_objective,
     compute_unsupervised_objective,
     one_class_distance,
     prepare_graph,
@@ -42,8 +46,10 @@ class _ToyHyperCHARM(nn.Module):
         self.in_proj = nn.Linear(node_dim, hidden_dim)
         self.layers = nn.ModuleList([_ToyHypergraphLayer(hidden_dim)])
         self.pred = nn.Sequential(nn.Linear(hidden_dim, 1))
+        self.forward_calls = 0
 
     def forward(self, graph):
+        self.forward_calls += 1
         hidden = torch.relu(self.in_proj(graph.x))
         for layer in self.layers:
             hidden = layer(hidden, graph)
@@ -293,4 +299,161 @@ def test_scoring_returns_node_hyperedge_and_response_anomalies():
     assert torch.isfinite(scores.node).all()
     assert torch.isfinite(scores.hyperedge).all()
     assert scores.response == scores.node[2:].max().item()
+    adapter.close()
+
+
+def test_disjoint_collate_offsets_indices_and_preserves_independent_embeddings():
+    torch.manual_seed(21)
+    model = _ToyHyperCHARM()
+    adapter = HyperCHARMEmbeddingAdapter(model)
+    first = _toy_hypergraph()
+    second = copy.deepcopy(first)
+    second["x"] = second["x"] + 10.0
+    second["response_idx"] = 3
+
+    batch = collate_hypergraphs(adapter, [first, second])
+
+    assert isinstance(batch, DisjointHypergraphBatch)
+    assert batch.node_ptr.tolist() == [0, 6, 12]
+    assert batch.edge_ptr.tolist() == [0, 2, 4]
+    assert batch.response_starts.tolist() == [2, 9]
+    assert torch.equal(
+        batch.he_index[:, : first["he_incidence_index"].size(1)],
+        first["he_incidence_index"],
+    )
+    expected_second_incidence = second["he_incidence_index"].clone()
+    expected_second_incidence[0] += 6
+    expected_second_incidence[1] += 2
+    assert torch.equal(
+        batch.he_index[:, first["he_incidence_index"].size(1) :],
+        expected_second_incidence,
+    )
+    assert torch.equal(
+        batch.node_graph[batch.he_index[0]],
+        batch.edge_graph[batch.he_index[1]],
+    )
+
+    adapter.eval()
+    with torch.no_grad():
+        batched_embeddings = adapter(batch)
+        first_embeddings = adapter(prepare_graph(adapter, first))
+        second_embeddings = adapter(prepare_graph(adapter, second))
+    assert torch.allclose(
+        batched_embeddings,
+        torch.cat([first_embeddings, second_embeddings]),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    adapter.close()
+
+
+def test_batched_corruption_never_uses_cross_graph_donors_or_swaps():
+    torch.manual_seed(23)
+    model = _ToyHyperCHARM()
+    adapter = HyperCHARMEmbeddingAdapter(model)
+    first = prepare_graph(adapter, _toy_hypergraph())
+    second_raw = copy.deepcopy(_toy_hypergraph())
+    second_raw["x"] = second_raw["x"] + 100.0
+    second = prepare_graph(adapter, second_raw)
+
+    corrupted, masks, influence_masks = corrupt_hypergraphs(
+        [first, second],
+        corruption_ratio=1.0,
+        feature_noise_scale=0.0,
+        incidence_swap_ratio=1.0,
+        generators=[
+            torch.Generator().manual_seed(31),
+            torch.Generator().manual_seed(37),
+        ],
+    )
+
+    assert len(corrupted) == len(masks) == len(influence_masks) == 2
+    assert corrupted[0].x.max() < 50.0
+    assert corrupted[1].x.min() > 50.0
+    for original, changed, mask, influence in zip(
+        (first, second),
+        corrupted,
+        masks,
+        influence_masks,
+    ):
+        assert changed.he_index[0].max() < original.x.size(0)
+        assert changed.he_index[1].max() < original.he_attr.size(0)
+        assert not mask[: original.response_idx].any()
+        assert not influence[: original.response_idx].any()
+
+    batch = collate_hypergraphs(adapter, corrupted)
+    assert torch.equal(
+        batch.node_graph[batch.he_index[0]],
+        batch.edge_graph[batch.he_index[1]],
+    )
+    adapter.close()
+
+
+def test_batched_objective_is_graph_mean_and_uses_two_forwards():
+    model, adapter, reference = _adapter_and_reference()
+    first = _toy_hypergraph()
+    second = copy.deepcopy(first)
+    second["x"] = second["x"] + 2.0
+    second["response_idx"] = 4
+    common = {
+        "contamination": 0.25,
+        "corruption_ratio": 0.5,
+        "feature_noise_scale": 0.1,
+        "incidence_swap_ratio": 0.5,
+        "ranking_margin": 0.7,
+        "variance_floor": 0.2,
+    }
+    adapter.eval()
+    model.forward_calls = 0
+
+    batched = compute_batched_unsupervised_objective(
+        adapter,
+        [first, second],
+        reference,
+        generators=[
+            torch.Generator().manual_seed(41),
+            torch.Generator().manual_seed(43),
+        ],
+        **common,
+    )
+
+    assert model.forward_calls == 2
+    model.forward_calls = 0
+    individual = [
+        compute_unsupervised_objective(
+            adapter,
+            graph,
+            reference,
+            generator=torch.Generator().manual_seed(seed),
+            **common,
+        )
+        for graph, seed in ((first, 41), (second, 43))
+    ]
+    assert model.forward_calls == 4
+    for name in ("total", "core", "ranking", "consistency", "variance"):
+        expected = torch.stack([getattr(loss, name) for loss in individual]).mean()
+        assert torch.allclose(
+            getattr(batched, name),
+            expected,
+            atol=1e-6,
+            rtol=1e-6,
+        )
+    assert batched.clean_distance.numel() == 6
+
+    singleton = compute_batched_unsupervised_objective(
+        adapter,
+        [first],
+        reference,
+        generators=[torch.Generator().manual_seed(47)],
+        **common,
+    )
+    scalar = compute_unsupervised_objective(
+        adapter,
+        first,
+        reference,
+        generator=torch.Generator().manual_seed(47),
+        **common,
+    )
+    for name in ("total", "core", "ranking", "consistency", "variance"):
+        assert torch.equal(getattr(singleton, name), getattr(scalar, name))
     adapter.close()

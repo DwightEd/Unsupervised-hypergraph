@@ -25,7 +25,7 @@ from unsupervised_hypergraph import (
     HyperCHARMEmbeddingAdapter,
     LossWeights,
     ReferenceDistribution,
-    compute_unsupervised_objective,
+    compute_batched_unsupervised_objective,
     prepare_graph,
     robust_reference_distribution,
     score_hypergraph,
@@ -452,6 +452,39 @@ def _atomic_torch_save(path: Path, payload: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _iter_loaded_graph_batches(
+    files: list[Path],
+    stats: NormalizationStats,
+    *,
+    batch_size: int,
+    max_batch_incidences: int | None,
+):
+    """Yield greedy graph batches without splitting an oversized graph."""
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    if max_batch_incidences is not None and max_batch_incidences <= 0:
+        raise ValueError("max_batch_incidences must be positive when provided")
+    batch: list[tuple[int, dict[str, Any]]] = []
+    batch_incidences = 0
+    for index, path in enumerate(files):
+        graph = load_graph(path, stats)
+        incidences = int(graph["he_incidence_index"].size(1))
+        over_budget = (
+            max_batch_incidences is not None
+            and batch
+            and batch_incidences + incidences > max_batch_incidences
+        )
+        if batch and (len(batch) >= batch_size or over_budget):
+            yield batch
+            batch = []
+            batch_incidences = 0
+        batch.append((index, graph))
+        batch_incidences += incidences
+    if batch:
+        yield batch
+
+
 def _validation_loss(
     adapter: HyperCHARMEmbeddingAdapter,
     files: list[Path],
@@ -466,17 +499,25 @@ def _validation_loss(
     variance_floor: float,
     weights: LossWeights,
     seed: int,
+    batch_size: int,
+    max_batch_incidences: int | None,
 ) -> float:
     if not files:
         return math.nan
     adapter.eval()
-    values: list[float] = []
+    total = 0.0
+    graph_count = 0
     with torch.no_grad():
-        for index, path in enumerate(files):
-            graph = load_graph(path, stats)
-            losses = compute_unsupervised_objective(
+        for batch in _iter_loaded_graph_batches(
+            files,
+            stats,
+            batch_size=batch_size,
+            max_batch_incidences=max_batch_incidences,
+        ):
+            indices, graphs = zip(*batch)
+            losses = compute_batched_unsupervised_objective(
                 adapter,
-                graph,
+                list(graphs),
                 reference,
                 contamination=contamination,
                 corruption_ratio=corruption_ratio,
@@ -485,10 +526,14 @@ def _validation_loss(
                 ranking_margin=ranking_margin,
                 variance_floor=variance_floor,
                 weights=weights,
-                generator=torch.Generator().manual_seed(seed + index),
+                generators=[
+                    torch.Generator().manual_seed(seed + index)
+                    for index in indices
+                ],
             )
-            values.append(float(losses.total.item()))
-    return sum(values) / len(values)
+            total += float(losses.total.item()) * len(batch)
+            graph_count += len(batch)
+    return total / graph_count
 
 
 def fit_model(
@@ -510,6 +555,8 @@ def fit_model(
     seed: int,
     weights: LossWeights | None = None,
     max_grad_norm: float = 1.0,
+    batch_size: int = 1,
+    max_batch_incidences: int | None = None,
 ) -> list[dict[str, float | int]]:
     """Fit using labels neither for loss nor checkpoint selection."""
 
@@ -529,18 +576,24 @@ def fit_model(
         adapter.train()
         epoch_files = list(train_files)
         order_rng.shuffle(epoch_files)
-        component_values: dict[str, list[float]] = {
-            "total": [],
-            "core": [],
-            "ranking": [],
-            "consistency": [],
-            "variance": [],
+        component_sums = {
+            "total": 0.0,
+            "core": 0.0,
+            "ranking": 0.0,
+            "consistency": 0.0,
+            "variance": 0.0,
         }
-        for index, path in enumerate(epoch_files):
-            graph = load_graph(path, stats)
-            losses = compute_unsupervised_objective(
+        trained_graphs = 0
+        for batch in _iter_loaded_graph_batches(
+            epoch_files,
+            stats,
+            batch_size=batch_size,
+            max_batch_incidences=max_batch_incidences,
+        ):
+            indices, graphs = zip(*batch)
+            losses = compute_batched_unsupervised_objective(
                 adapter,
-                graph,
+                list(graphs),
                 reference,
                 contamination=contamination,
                 corruption_ratio=corruption_ratio,
@@ -549,9 +602,12 @@ def fit_model(
                 ranking_margin=ranking_margin,
                 variance_floor=variance_floor,
                 weights=weights,
-                generator=torch.Generator().manual_seed(
-                    seed + epoch * 100_000 + index
-                ),
+                generators=[
+                    torch.Generator().manual_seed(
+                        seed + epoch * 100_000 + index
+                    )
+                    for index in indices
+                ],
             )
             optimizer.zero_grad()
             losses.total.backward()
@@ -560,15 +616,13 @@ def fit_model(
                 max_grad_norm,
             )
             optimizer.step()
-            component_values["total"].append(float(losses.total.item()))
-            component_values["core"].append(float(losses.core.item()))
-            component_values["ranking"].append(float(losses.ranking.item()))
-            component_values["consistency"].append(
-                float(losses.consistency.item())
-            )
-            component_values["variance"].append(float(losses.variance.item()))
+            for name in component_sums:
+                component_sums[name] += float(getattr(losses, name).item()) * len(
+                    batch
+                )
+            trained_graphs += len(batch)
 
-        train_loss = sum(component_values["total"]) / len(component_values["total"])
+        train_loss = component_sums["total"] / trained_graphs
         val_loss = _validation_loss(
             adapter,
             val_files,
@@ -582,6 +636,8 @@ def fit_model(
             variance_floor=variance_floor,
             weights=weights,
             seed=seed + 10_000_000,
+            batch_size=batch_size,
+            max_batch_incidences=max_batch_incidences,
         )
         selection_loss = train_loss if math.isnan(val_loss) else val_loss
         row: dict[str, float | int] = {
@@ -590,9 +646,7 @@ def fit_model(
             "val_loss": selection_loss,
         }
         for name in ("core", "ranking", "consistency", "variance"):
-            row[f"train_{name}"] = (
-                sum(component_values[name]) / len(component_values[name])
-            )
+            row[f"train_{name}"] = component_sums[name] / trained_graphs
         history.append(row)
 
         if selection_loss < best_value:
@@ -682,6 +736,8 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--max-batch-incidences", type=int)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--hidden-dim", type=int, default=128)
@@ -947,6 +1003,8 @@ def main() -> None:
         variance_floor=args.variance_floor,
         seed=args.seed,
         weights=loss_weights,
+        batch_size=args.batch_size,
+        max_batch_incidences=args.max_batch_incidences,
     )
     for row in history:
         print(

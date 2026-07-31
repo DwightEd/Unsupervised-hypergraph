@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import random
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,10 @@ from train_unsupervised_hypergraph import (
     require_compatible_extraction_manifests,
     split_files,
 )
-from unsupervised_hypergraph import HyperCHARMEmbeddingAdapter
+from unsupervised_hypergraph import (
+    HyperCHARMEmbeddingAdapter,
+    compute_unsupervised_objective,
+)
 
 
 class _Layer(nn.Module):
@@ -35,8 +39,10 @@ class _Model(nn.Module):
         self.in_proj = nn.Linear(node_dim, hidden_dim)
         self.layers = nn.ModuleList([_Layer(hidden_dim)])
         self.pred = nn.Sequential(nn.Linear(hidden_dim, 1))
+        self.forward_calls = 0
 
     def forward(self, graph):
+        self.forward_calls += 1
         hidden = torch.relu(self.in_proj(graph.x))
         for layer in self.layers:
             hidden = layer(hidden, graph)
@@ -293,3 +299,103 @@ def test_fit_model_runs_one_label_free_training_epoch(tmp_path):
     assert history[0]["val_loss"] >= 0.0
     assert history[0]["train_ranking"] >= 0.0
     adapter.close()
+
+
+def test_fit_model_batches_forwards_and_weights_history_by_graph(tmp_path):
+    paths = _save_graphs(tmp_path, 3)
+    stats = fit_normalization_stats(paths)
+    torch.manual_seed(29)
+    model = _Model()
+    for parameter in model.pred.parameters():
+        parameter.requires_grad_(False)
+    adapter = HyperCHARMEmbeddingAdapter(model)
+    reference = estimate_reference_distribution(
+        adapter,
+        paths,
+        stats,
+        max_tokens=100,
+        seed=5,
+        epsilon=1e-2,
+    )
+    seed = 17
+    ordered = list(paths)
+    random.Random(seed).shuffle(ordered)
+    expected_components = {
+        name: []
+        for name in ("total", "core", "ranking", "consistency", "variance")
+    }
+    adapter.train()
+    with torch.no_grad():
+        for index, path in enumerate(ordered):
+            loss = compute_unsupervised_objective(
+                adapter,
+                load_graph(path, stats),
+                reference,
+                contamination=0.1,
+                corruption_ratio=0.5,
+                feature_noise_scale=0.1,
+                incidence_swap_ratio=0.5,
+                ranking_margin=1.0,
+                variance_floor=0.1,
+                generator=torch.Generator().manual_seed(
+                    seed + 100_000 + index
+                ),
+            )
+            for name in expected_components:
+                expected_components[name].append(float(getattr(loss, name)))
+
+    model.forward_calls = 0
+    optimizer = torch.optim.SGD(
+        [parameter for parameter in model.parameters() if parameter.requires_grad],
+        lr=0.0,
+    )
+    history = fit_model(
+        adapter,
+        paths,
+        [],
+        stats,
+        reference,
+        optimizer,
+        epochs=1,
+        patience=1,
+        contamination=0.1,
+        corruption_ratio=0.5,
+        feature_noise_scale=0.1,
+        incidence_swap_ratio=0.5,
+        ranking_margin=1.0,
+        variance_floor=0.1,
+        seed=seed,
+        batch_size=3,
+        max_batch_incidences=12,
+    )
+
+    # Three six-incidence graphs are greedily grouped as [2, 1], and each
+    # disjoint batch requires one clean plus one corrupted forward.
+    assert model.forward_calls == 4
+    assert history[0]["train_loss"] == pytest.approx(
+        sum(expected_components["total"]) / 3,
+        rel=1e-6,
+        abs=1e-6,
+    )
+    for name in ("core", "ranking", "consistency", "variance"):
+        assert history[0][f"train_{name}"] == pytest.approx(
+            sum(expected_components[name]) / 3,
+            rel=1e-6,
+            abs=1e-6,
+        )
+    adapter.close()
+
+
+def test_training_cli_exposes_disjoint_batch_controls():
+    project_dir = Path(__file__).resolve().parents[1]
+    completed = subprocess.run(
+        [sys.executable, "train_unsupervised_hypergraph.py", "--help"],
+        cwd=project_dir,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "--batch-size" in completed.stdout
+    assert "--max-batch-incidences" in completed.stdout

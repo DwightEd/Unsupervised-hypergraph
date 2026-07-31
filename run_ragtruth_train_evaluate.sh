@@ -22,7 +22,20 @@ METRICS_PATH="${METRICS_PATH:-$RUN_ROOT/evaluation_metrics.json}"
 REPORT_PATH="${REPORT_PATH:-$RUN_ROOT/evaluation_report.txt}"
 
 CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-4}"
+MAX_BATCH_INCIDENCES="${MAX_BATCH_INCIDENCES:-1000000}"
 export CUDA_VISIBLE_DEVICES
+
+if ! [[ "$TRAIN_BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+  printf 'TRAIN_BATCH_SIZE must be a positive integer, got %s\n' \
+    "$TRAIN_BATCH_SIZE" >&2
+  exit 1
+fi
+if ! [[ "$MAX_BATCH_INCIDENCES" =~ ^[1-9][0-9]*$ ]]; then
+  printf 'MAX_BATCH_INCIDENCES must be a positive integer, got %s\n' \
+    "$MAX_BATCH_INCIDENCES" >&2
+  exit 1
+fi
 
 if [[ -z "${PYTHON_BIN:-}" ]]; then
   if [[ -x "$SCRIPT_DIR/.venv/bin/python" ]]; then
@@ -61,6 +74,8 @@ printf 'Resolved project: %s\n' "$SCRIPT_DIR"
 printf 'Git commit:       %s\n' "$(git rev-parse HEAD)"
 printf 'Validated graphs: %s\n' "$HG_ROOT"
 printf 'Run outputs:      %s\n' "$RUN_ROOT"
+printf 'Graph batch size: %s (incidence cap: %s)\n' \
+  "$TRAIN_BATCH_SIZE" "$MAX_BATCH_INCIDENCES"
 
 "$PYTHON_BIN" - <<'PY'
 import sys
@@ -94,6 +109,8 @@ printf 'Training the label-free detector and scoring the held-out test split ...
   --patience 5 \
   --hidden-dim 128 \
   --num-layers 2 \
+  --batch-size "$TRAIN_BATCH_SIZE" \
+  --max-batch-incidences "$MAX_BATCH_INCIDENCES" \
   --contamination 0.10 \
   --corruption-ratio 0.15 \
   --feature-noise-scale 0.10 \
