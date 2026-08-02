@@ -375,6 +375,37 @@ def test_cache_view_accepts_floor_equality_created_by_storage_quantization():
     )
 
 
+def test_cache_view_accepts_legacy_bfloat16_to_float16_mass_rounding():
+    cache = _cache_fixture(layers=1, heads=1)
+    source_pair = torch.tensor([0.60, 0.40], dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    stored_pair = source_pair.to(torch.float16)
+    cache["cache_dtype"] = "torch.float16"
+    cache["attention_diagonal"] = torch.as_tensor(
+        cache["attention_diagonal"]
+    ).to(torch.float16)
+    cache["attention_diagonal"][0, 0, 2] = stored_pair[0]
+    cache["response_row_ptr"] = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    cache["response_column_indices"] = torch.tensor(
+        [0, 0, 0],
+        dtype=torch.int32,
+    )
+    cache["response_values"] = torch.tensor(
+        [float(stored_pair[1]), 0.20, 0.20],
+        dtype=torch.float16,
+    )
+
+    stored_total = float(stored_pair.sum(dtype=torch.float64))
+    previous_tolerance = float(torch.finfo(torch.float16).eps) + 8.0 * float(
+        torch.finfo(torch.float32).eps
+    )
+    assert stored_total > 1.0 + previous_tolerance
+
+    view = AttentionCacheView.from_object(cache)
+    assert view.values[0] == float(stored_pair[1])
+
+
 def test_formal_feature_path_has_no_per_edge_or_per_csr_row_python_loops():
     guarded_functions = (
         HypergraphView.from_object,

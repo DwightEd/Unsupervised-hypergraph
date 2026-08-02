@@ -9,6 +9,8 @@ from typing import Any
 
 import torch
 
+from attention_cache_numerics import attention_mass_rounding_tolerance
+
 
 _NO_DEFAULT = object()
 _MISSING = object()
@@ -367,12 +369,30 @@ class AttentionCacheView:
             lengths=row_lengths,
         )
         response_diagonal = diagonal[:, :, response_idx:].reshape(-1).to(torch.float64)
-        rounding_tolerance = max(
-            float(torch.finfo(raw_diagonal.dtype).eps),
-            float(torch.finfo(raw_values.dtype).eps),
-        ) + 8.0 * float(torch.finfo(torch.float32).eps)
-        if bool((response_diagonal + retained_mass > 1.0 + rounding_tolerance).any()):
-            raise ValueError("retained and diagonal attention mass exceeds one")
+        rounding_tolerance = torch.maximum(
+            attention_mass_rounding_tolerance(
+                row_lengths,
+                storage_dtype=raw_diagonal.dtype,
+            ),
+            attention_mass_rounding_tolerance(
+                row_lengths,
+                storage_dtype=raw_values.dtype,
+            ),
+        )
+        total_mass = response_diagonal + retained_mass
+        violations = total_mass > 1.0 + rounding_tolerance
+        if bool(violations.any()):
+            excess = total_mass - 1.0 - rounding_tolerance
+            worst_row = int(torch.argmax(excess).item())
+            raise ValueError(
+                "retained and diagonal attention mass exceeds one beyond "
+                "supported rounding; "
+                f"row={worst_row}, total_mass={float(total_mass[worst_row]):.9g}, "
+                "allowed_excess="
+                f"{float(rounding_tolerance[worst_row]):.9g}, "
+                f"diagonal_dtype={raw_diagonal.dtype}, "
+                f"values_dtype={raw_values.dtype}"
+            )
         entry_rows = torch.repeat_interleave(
             torch.arange(expected_rows, dtype=torch.long),
             row_lengths,

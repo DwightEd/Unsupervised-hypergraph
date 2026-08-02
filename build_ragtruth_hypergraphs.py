@@ -14,6 +14,8 @@ from typing import Any
 
 import torch
 
+from attention_cache_numerics import attention_mass_rounding_tolerance
+
 
 BUILDER_SCHEMA = "original-all-layers-all-heads-full-context-v2"
 ATTENTION_CACHE_SCHEMA = "ragtruth-all-layers-all-heads-sparse-response-csr-v1"
@@ -1484,14 +1486,21 @@ def validate_attention_cache(
         .reshape(-1)
         .to(device=values.device, dtype=torch.float64)
     )
-    rounding_tolerance = (
-        torch.finfo(values.dtype).eps + 8.0 * torch.finfo(torch.float32).eps
+    rounding_tolerance = attention_mass_rounding_tolerance(
+        row_counts.to(device=values.device),
+        storage_dtype=values.dtype,
     )
-    if bool(
-        (retained_mass + response_diagonal > 1.0 + rounding_tolerance).any().item()
-    ):
+    total_mass = retained_mass + response_diagonal
+    violations = total_mass > 1.0 + rounding_tolerance
+    if bool(violations.any().item()):
+        excess = total_mass - 1.0 - rounding_tolerance
+        worst_row = int(torch.argmax(excess).item())
         raise ArtifactValidationError(
-            "attention cache retained row mass plus diagonal exceeds one"
+            "attention cache retained row mass plus diagonal exceeds one beyond "
+            "supported rounding; "
+            f"row={worst_row}, total_mass={float(total_mass[worst_row]):.9g}, "
+            f"allowed_excess={float(rounding_tolerance[worst_row]):.9g}, "
+            f"storage_dtype={values.dtype}"
         )
 
 

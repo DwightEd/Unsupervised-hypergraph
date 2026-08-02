@@ -800,9 +800,43 @@ def test_attention_cache_accepts_small_dtype_rounding_excess_in_row_mass():
     )
 
 
+def test_attention_cache_accepts_legacy_bfloat16_to_float16_mass_rounding():
+    cache, sample, input_ids, token_labels = _valid_attention_cache()
+    source_pair = torch.tensor([0.60, 0.40], dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    stored_pair = source_pair.to(torch.float16)
+    cache["attention_diagonal"][0, 0, 2] = stored_pair[0]
+    cache["response_values"][0] = stored_pair[1]
+
+    stored_total = float(stored_pair.sum(dtype=torch.float64))
+    previous_tolerance = float(torch.finfo(torch.float16).eps) + 8.0 * float(
+        torch.finfo(torch.float32).eps
+    )
+    assert stored_total > 1.0 + previous_tolerance
+
+    _validate_valid_attention_cache(
+        cache,
+        sample,
+        input_ids,
+        token_labels,
+    )
+
+
 def test_attention_cache_rejects_retained_mass_plus_diagonal_above_one():
     cache, sample, input_ids, token_labels = _valid_attention_cache()
-    cache["response_values"][0] = 0.75
+    cache["attention_diagonal"][0, 0, 2] = torch.tensor(
+        0.6044921875,
+        dtype=torch.float16,
+    )
+    cache["response_values"][0] = torch.tensor(
+        0.400390625,
+        dtype=torch.float16,
+    )
+    stored_total = float(cache["attention_diagonal"][0, 0, 2]) + float(
+        cache["response_values"][0]
+    )
+    assert 1.0045 < stored_total < 1.01
 
     with pytest.raises(ArtifactValidationError, match="row mass"):
         _validate_valid_attention_cache(
