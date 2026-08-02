@@ -1,0 +1,21 @@
+"""Label-isolated response features and one-class baselines.
+
+This package deliberately has no dependency on ``torch_geometric``.  It reads
+the persisted attention hypergraph tensors through a strict whitelist and
+never exposes annotation or provenance fields to a detector.
+"""
+
+from .features import FeatureVector, ResponseFeatureExtractor
+from .schemas import FeatureSchema, get_feature_schema
+from .views import AttentionCacheView, AttentionLayout, HypergraphView
+
+__all__ = [
+    "AttentionCacheView",
+    "AttentionLayout",
+    "FeatureSchema",
+    "FeatureVector",
+    "HypergraphView",
+    "ResponseFeatureExtractor",
+    "get_feature_schema",
+]
+
