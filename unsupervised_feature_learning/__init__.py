@@ -6,6 +6,11 @@ never exposes annotation or provenance fields to a detector.
 """
 
 from .features import FeatureVector, ResponseFeatureExtractor
+from .detectors import (
+    QuantileCalibrator,
+    RobustDiagonalDetector,
+    ShrinkageMahalanobisDetector,
+)
 from .schemas import FeatureSchema, get_feature_schema
 from .views import AttentionCacheView, AttentionLayout, HypergraphView
 
@@ -15,7 +20,9 @@ __all__ = [
     "FeatureSchema",
     "FeatureVector",
     "HypergraphView",
+    "QuantileCalibrator",
     "ResponseFeatureExtractor",
+    "RobustDiagonalDetector",
+    "ShrinkageMahalanobisDetector",
     "get_feature_schema",
 ]
-
