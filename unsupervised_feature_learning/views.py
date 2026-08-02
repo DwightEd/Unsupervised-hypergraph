@@ -313,7 +313,10 @@ class AttentionCacheView:
         layout = _optional_layout(source, None)
         if layout is None:
             raise ValueError("attention cache requires layer/head layout metadata")
-        floor = float(torch.as_tensor(_read(source, "attention_floor")).item())
+        # Persisted scalar metadata is already a Python float. Converting it
+        # through torch.as_tensor first can round (for example 0.05 upward in
+        # float32) and incorrectly reject a requested tau equal to the floor.
+        floor = float(_read(source, "attention_floor"))
 
         if diagonal.ndim != 3:
             raise ValueError(

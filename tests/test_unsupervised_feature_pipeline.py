@@ -1120,3 +1120,114 @@ def test_full_shell_run_materializes_formal_train_and_finishes(tmp_path):
     assert (output_dir / "split_integrity.json").is_file()
     assert (output_dir / "detector.calibrated.pt").is_file()
     assert (output_dir / "test.scores.jsonl").is_file()
+
+
+def test_partial_cache_pilot_shell_accepts_an_in_progress_manifest(tmp_path):
+    project_root = Path(__file__).resolve().parents[1]
+    script = project_root / "run_partial_attention_feature_pilot.sh"
+    bash = shutil.which("bash")
+    if bash is None and os.name == "nt":
+        candidate = Path("C:/Program Files/Git/bin/bash.exe")
+        bash = str(candidate) if candidate.is_file() else None
+    if bash is None:
+        pytest.skip("bash is unavailable")
+
+    def bash_path(path: Path) -> str:
+        if os.name != "nt":
+            return str(path)
+        result = subprocess.run(
+            [bash, "-lc", 'cygpath -u "$1"', "_", str(path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip()
+
+    cache_dir = tmp_path / "in-progress-cache"
+    _write_formal_cache_directory(cache_dir)
+    hallucinated_path = cache_dir / "attention_formal.pt"
+    correct = torch.load(
+        hallucinated_path,
+        map_location="cpu",
+        weights_only=True,
+    )
+    correct["source_id"] = "cache-source-correct"
+    correct["response_id"] = "cache-response-correct"
+    correct["y_token"] = torch.zeros_like(correct["y_token"])
+    correct["token_ids"] = torch.as_tensor(correct["token_ids"]).clone()
+    correct["token_ids"][-1] += 1
+    correct["attention_diagonal"] = torch.as_tensor(
+        correct["attention_diagonal"]
+    ).clone()
+    correct["attention_diagonal"][..., 2:] -= 0.05
+    torch.save(correct, cache_dir / "attention_correct.pt")
+
+    manifest_path = cache_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["state"] = "in_progress"
+    manifest["saved"] = 2
+    manifest.pop("cache_files")
+    manifest.pop("cache_file_names")
+    manifest.pop("cache_files_sha256")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    output_dir = tmp_path / "partial-pilot-output"
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "PYTHON_BIN": bash_path(Path(sys.executable)),
+            "ATTENTION_CACHE_DIR": bash_path(cache_dir),
+            "OUTPUT_DIR": bash_path(output_dir),
+            "ATTENTION_TAU": "0.05",
+        }
+    )
+    completed = subprocess.run(
+        [bash, bash_path(script)],
+        cwd=project_root,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    metadata = json.loads(
+        (output_dir / "snapshot_metadata.json").read_text(encoding="utf-8")
+    )
+    assert metadata["source_manifest_state"] == "in_progress"
+    assert metadata["snapshot_files"] == 2
+    artifact = torch.load(
+        output_dir / "partial.features.pt",
+        map_location="cpu",
+        weights_only=True,
+    )
+    assert artifact["values"].shape == (2, 94)
+    comparison = json.loads(
+        (output_dir / "partial.feature_comparison.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert comparison["negative_count"] == 1
+    assert comparison["positive_count"] == 1
+    assert (output_dir / "ranked_features.tsv").is_file()
+    assert (output_dir / "ranked_nonboundary_features.tsv").is_file()
+
+
+def test_partial_cache_pilot_shell_documents_its_exploratory_contract():
+    project_root = Path(__file__).resolve().parents[1]
+    script = project_root / "run_partial_attention_feature_pilot.sh"
+    contents = script.read_text(encoding="utf-8")
+
+    assert "set -euo pipefail" in contents
+    assert "ATTENTION_CACHE_DIR" in contents
+    assert "--allow-legacy-artifacts" in contents
+    assert "source_manifest_state" in contents
+    assert "state must be 'complete'" not in contents
+    assert "mostly-normal" not in contents
+    assert " fit " not in contents
+    assert " calibrate " not in contents
+    assert " score " not in contents
+
+    bash = shutil.which("bash")
+    if bash:
+        subprocess.run([bash, "-n", str(script)], check=True)

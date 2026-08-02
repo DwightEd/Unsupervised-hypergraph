@@ -103,6 +103,23 @@ literature audit, exact cache limitations, and HaluEval QA/BoolQ controls are
 documented in
 [`unsupervised_feature_learning/RESEARCH.md`](unsupervised_feature_learning/RESEARCH.md).
 
+An attention extraction does not have to finish before an exploratory feature
+comparison. The partial-cache pilot freezes the currently completed `.pt`
+files with hard links, extracts the 94-dimensional cache schema, and only then
+joins response labels for a descriptive correct-versus-hallucinated report:
+
+```bash
+ATTENTION_CACHE_DIR=/path/to/in_progress_attention_cache/train \
+PYTHON_BIN="$(command -v python)" \
+bash ./run_partial_attention_feature_pilot.sh
+```
+
+The source cache can continue growing while this command runs. Its output is
+explicitly marked exploratory and is not a replacement for the completed,
+held-out audit. The main formal runner intentionally continues to require a
+complete content-bound manifest. The pilot defaults to the cache's recorded
+attention floor; `ATTENTION_TAU` may override it but cannot go below that floor.
+
 ## Label isolation
 
 The unsupervised loader exposes only:
