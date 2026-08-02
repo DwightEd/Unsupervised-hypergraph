@@ -82,6 +82,24 @@ label-free graph corruption for anomaly learning in
 [GraphCAD-pre](https://arxiv.org/abs/2108.07516), while retaining the project's
 original hypergraph backbone.
 
+## Feature-first research module
+
+Before adding another graph loss, the independent
+[`unsupervised_feature_learning`](unsupervised_feature_learning/README.md)
+package audits what the persisted hypergraphs and sparse attention caches can
+actually support. It extracts fixed-width, label-isolated response features,
+fits robust diagonal or shrinkage-Mahalanobis one-class baselines, calibrates
+on a separate reference split, and scores held-out files without importing
+PyG or reading annotation fields. A detector must record either a
+`clean-reference` or `mostly-normal` assumption; the package does not claim
+prevalence-free semantic anomaly identification.
+
+Run the complete feature audit with
+[`run_unsupervised_feature_audit.sh`](run_unsupervised_feature_audit.sh). The
+literature audit, exact cache limitations, and HaluEval QA/BoolQ controls are
+documented in
+[`unsupervised_feature_learning/RESEARCH.md`](unsupervised_feature_learning/RESEARCH.md).
+
 ## Label isolation
 
 The unsupervised loader exposes only:

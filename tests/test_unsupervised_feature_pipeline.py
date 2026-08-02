@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
+import subprocess
 
 import pytest
 import torch
@@ -285,3 +287,20 @@ def test_cli_rejects_mixed_graph_construction_contracts(tmp_path):
                 str(tmp_path / "features.index.jsonl"),
             ]
         )
+
+
+def test_full_feature_audit_shell_script_is_strict_and_label_isolated():
+    project_root = Path(__file__).resolve().parents[1]
+    script = project_root / "run_unsupervised_feature_audit.sh"
+    contents = script.read_text(encoding="utf-8")
+
+    assert "set -euo pipefail" in contents
+    assert "REFERENCE_ASSUMPTION" in contents
+    for command in ("extract", "inspect", "fit", "calibrate", "score"):
+        assert f" {command}" in contents
+    assert "y_token" not in contents
+    assert "response_label" not in contents
+
+    bash = shutil.which("bash")
+    if bash:
+        subprocess.run([bash, "-n", str(script)], check=True)
