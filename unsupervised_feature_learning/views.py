@@ -216,28 +216,37 @@ class HypergraphView:
         if bool((member_counts < 2).any()):
             raise ValueError("each hyperedge requires history and a response center")
 
-        inferred_marks = []
-        for edge_id in range(edge_count):
-            members = nodes[edges == edge_id]
-            center = int(members.max())
-            if center < response_idx:
-                raise ValueError("each hyperedge must have a response center")
-            if torch.unique(members).numel() != members.numel():
-                raise ValueError("a hyperedge cannot repeat a member")
-            if int((members == center).sum()) != 1:
-                raise ValueError("each hyperedge must have one response center")
-            history = members[members != center]
-            if not history.numel() or bool((history >= center).any()):
-                raise ValueError("hyperedge members violate causal ordering")
-            inferred_marks.append(
-                torch.tensor(
-                    [1.0, 0.0]
-                    if bool((history < response_idx).any())
-                    else [0.0, 1.0],
-                    dtype=torch.float32,
-                )
+        expected_edges = torch.repeat_interleave(
+            torch.arange(edge_count, dtype=torch.long),
+            member_counts.to(torch.long),
+        )
+        if not torch.equal(edges, expected_edges):
+            raise ValueError(
+                "hypergraph incidences must use the formal contiguous edge order"
             )
-        inferred_mark = torch.stack(inferred_marks)
+        center_positions = member_counts.to(torch.long).cumsum(dim=0) - 1
+        centers = nodes[center_positions]
+        if bool((centers < response_idx).any()):
+            raise ValueError("each hyperedge must have a response center")
+
+        same_edge = edges[1:] == edges[:-1]
+        if bool((same_edge & (nodes[1:] == nodes[:-1])).any()):
+            raise ValueError("a hyperedge cannot repeat a member")
+        if bool((same_edge & (nodes[1:] < nodes[:-1])).any()):
+            raise ValueError("hyperedge members violate causal ordering")
+
+        center_mask = torch.zeros(nodes.numel(), dtype=torch.bool)
+        center_mask[center_positions] = True
+        history_mask = ~center_mask
+        prompt_history_counts = torch.bincount(
+            edges[history_mask & (nodes < response_idx)],
+            minlength=edge_count,
+        )
+        crosses_prompt = prompt_history_counts > 0
+        inferred_mark = torch.stack(
+            [crosses_prompt, ~crosses_prompt],
+            dim=1,
+        ).to(torch.float32)
         if raw_mark is None:
             edge_mark = inferred_mark
         else:
@@ -278,10 +287,19 @@ class AttentionCacheView:
         cls,
         source: Mapping[str, Any] | Any,
     ) -> "AttentionCacheView":
-        diagonal = _float_tensor(
-            _read(source, "attention_diagonal"),
-            "attention_diagonal",
+        raw_diagonal = (
+            torch.as_tensor(_read(source, "attention_diagonal")).detach().cpu()
         )
+        raw_values = torch.as_tensor(_read(source, "response_values")).detach().cpu()
+        if not raw_diagonal.is_floating_point() or not raw_values.is_floating_point():
+            raise ValueError("attention cache tensors must use floating-point storage")
+        stored_dtype = _read(source, "cache_dtype", _MISSING)
+        if stored_dtype is not _MISSING and (
+            str(raw_diagonal.dtype) != str(stored_dtype)
+            or str(raw_values.dtype) != str(stored_dtype)
+        ):
+            raise ValueError("attention cache tensor dtype disagrees with cache_dtype")
+        diagonal = _float_tensor(raw_diagonal, "attention_diagonal")
         row_ptr = _long_tensor(
             _read(source, "response_row_ptr"),
             "response_row_ptr",
@@ -290,10 +308,7 @@ class AttentionCacheView:
             _read(source, "response_column_indices"),
             "response_column_indices",
         ).flatten()
-        values = _float_tensor(
-            _read(source, "response_values"),
-            "response_values",
-        ).flatten()
+        values = _float_tensor(raw_values, "response_values").flatten()
         response_idx = _scalar_int(_read(source, "response_idx"), "response_idx")
         layout = _optional_layout(source, None)
         if layout is None:
@@ -301,7 +316,9 @@ class AttentionCacheView:
         floor = float(torch.as_tensor(_read(source, "attention_floor")).item())
 
         if diagonal.ndim != 3:
-            raise ValueError("attention_diagonal must have shape [layers, heads, tokens]")
+            raise ValueError(
+                "attention_diagonal must have shape [layers, heads, tokens]"
+            )
         if diagonal.shape[:2] != (layout.layers, layout.heads):
             raise ValueError("attention cache layout does not match its diagonal")
         if bool(((diagonal < 0.0) | (diagonal > 1.0)).any()):
@@ -310,7 +327,10 @@ class AttentionCacheView:
         if not 0 < response_idx < total_tokens:
             raise ValueError("response_idx must split non-empty prompt and response")
         token_ids = _read(source, "token_ids", _MISSING)
-        if token_ids is not _MISSING and torch.as_tensor(token_ids).numel() != total_tokens:
+        if (
+            token_ids is not _MISSING
+            and torch.as_tensor(token_ids).numel() != total_tokens
+        ):
             raise ValueError("token_ids length does not match attention cache")
         if not math.isfinite(floor) or not 0.0 <= floor <= 1.0:
             raise ValueError("attention_floor must lie in [0, 1]")
@@ -328,20 +348,38 @@ class AttentionCacheView:
         if values.numel() and bool(((values < 0.0) | (values > 1.0)).any()):
             raise ValueError("attention cache values must lie in [0, 1]")
 
+        # The builder compares float32 attention against the Python floor and
+        # only then stores the retained values in the requested cache dtype.
+        # Rounding is monotone, so a legitimate stored value can equal (but
+        # cannot be below) the floor represented in that storage dtype.
+        stored_floor = float(torch.tensor(floor, dtype=raw_values.dtype))
+        if values.numel() and bool((values < stored_floor).any()):
+            raise ValueError("retained attention value is below its attention floor")
+
         response_tokens = total_tokens - response_idx
-        for row in range(expected_rows):
-            start = int(row_ptr[row])
-            end = int(row_ptr[row + 1])
-            row_columns = columns[start:end]
-            relative_center = row % response_tokens
-            center = response_idx + relative_center
-            if row_columns.numel() and (
-                int(row_columns.min()) < 0 or bool((row_columns >= center).any())
-            ):
+        row_lengths = row_ptr[1:] - row_ptr[:-1]
+        retained_mass = torch.segment_reduce(
+            values.to(torch.float64),
+            "sum",
+            lengths=row_lengths,
+        )
+        response_diagonal = diagonal[:, :, response_idx:].reshape(-1).to(torch.float64)
+        rounding_tolerance = max(
+            float(torch.finfo(raw_diagonal.dtype).eps),
+            float(torch.finfo(raw_values.dtype).eps),
+        ) + 8.0 * float(torch.finfo(torch.float32).eps)
+        if bool((response_diagonal + retained_mass > 1.0 + rounding_tolerance).any()):
+            raise ValueError("retained and diagonal attention mass exceeds one")
+        entry_rows = torch.repeat_interleave(
+            torch.arange(expected_rows, dtype=torch.long),
+            row_lengths,
+        )
+        if columns.numel():
+            centers = response_idx + entry_rows.remainder(response_tokens)
+            if bool((columns < 0).any()) or bool((columns >= centers).any()):
                 raise ValueError("attention cache columns violate causal ordering")
-            if row_columns.numel() > 1 and bool(
-                (row_columns[1:] <= row_columns[:-1]).any()
-            ):
+            same_row = entry_rows[1:] == entry_rows[:-1]
+            if bool((same_row & (columns[1:] <= columns[:-1])).any()):
                 raise ValueError("attention cache columns must be unique and sorted")
 
         return cls(

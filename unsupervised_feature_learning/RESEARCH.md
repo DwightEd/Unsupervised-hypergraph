@@ -25,6 +25,7 @@
 | MIND | 从 Wikipedia 实体续写规则制造正负伪标签，取 hidden state 后以 BCE 训练 MLP | 伪监督，不是无目标 one-class | 可能学到实体复现/生成格式，不能证明识别自然幻觉 |
 | Lookback Lens | 每层/头计算 context 与已生成 token attention 比，使用幻觉 span 标签训练 logistic regression | 标准监督 probe | 原始 ratio 值可做无标签描述量，但当前稀疏 cache 不能精确恢复完整分母 |
 | EigenScore/INSIDE | 同一问题采样多个回答，取中层 hidden state，计算协方差谱/log-det | detector-label-free，但多回答、多次生成 | 当前单回答 cache 无法实现；稳定且一致地答错仍可能低分 |
+| RAUQ | 动态选择 attention head，将前一 token attention 与生成概率递归聚合 | label-free、single-response | 当前 cache 没有生成概率，只能做 attention-only 消融；重复、长度和 tokenization 仍是捷径 |
 | Token Mahalanobis | 用高质量/正确回答 hidden embeddings 拟合密度；公开主方法还用线性回归组合层分数与概率 | clean-reference + 监督组合 | 不能把强结果改写为完全无监督；适合做透明的 one-class 消融 |
 | Deep SVDD/OCGNN | 正常参考嵌入到 hypersphere | one-class | 可不依赖测试比例，但需要 normal-only 或污染上界 |
 | GraphMAE | 掩码节点属性并做 scaled cosine reconstruction | 自监督表示学习 | layer/head block masking 比逐元素随机噪声更合理，但残差作异常分数仍需分布假设 |
@@ -36,13 +37,18 @@
 - [MIND，Findings of ACL 2024](https://aclanthology.org/2024.findings-acl.854/)；[官方代码](https://github.com/oneal2000/MIND)
 - [Lookback Lens，EMNLP 2024](https://aclanthology.org/2024.emnlp-main.84/)；[官方代码](https://github.com/voidism/Lookback-Lens)
 - [INSIDE/EigenScore，ICLR 2024 预印本](https://arxiv.org/abs/2402.03744)；[官方代码](https://github.com/D2I-ai/eigenscore)
+- [RAUQ 预印本](https://arxiv.org/abs/2505.20045)；[官方代码](https://github.com/mbzuai-nlp/rauq-hallucination-detection)
 - [Token-Level Mahalanobis，NAACL 2025](https://aclanthology.org/2025.naacl-long.113/)；[官方代码](https://github.com/ArtemVazh/token_mahalanobis_distance)
 - [Deep SVDD，ICML 2018](https://proceedings.mlr.press/v80/ruff18a.html)
 - [OCGNN 论文](https://arxiv.org/abs/2002.09594)
 - [GraphMAE 论文](https://doi.org/10.1145/3534678.3539321)；[官方代码](https://github.com/THUDM/GraphMAE)
 - [HypeBoy，ICLR 2023](https://openreview.net/forum?id=DZUzOKE6og)；[官方代码](https://github.com/kswoo97/hypeboy)
+- [TriCL，AAAI 2023](https://ojs.aaai.org/index.php/AAAI/article/view/26019)；[官方代码](https://github.com/wooner49/TriCL)
 - [GOOD-D 论文](https://arxiv.org/abs/2211.04208)；[官方代码](https://github.com/yixinliu233/G-OOD-D)
 - [GLocalKD 论文](https://arxiv.org/abs/2112.10063)；[官方代码](https://github.com/RongrongMa/GLocalKD)
+- [DOMINANT，SDM 2019](https://epubs.siam.org/doi/abs/10.1137/1.9781611975673.67)
+- [CoLA，IEEE TNNLS](https://doi.org/10.1109/TNNLS.2021.3068344)
+- [SL-GAD，IEEE TKDE](https://doi.org/10.1109/TKDE.2021.3119326)
 - [跨任务/合成到自然幻觉 probe 的负迁移证据，Findings of ACL 2024](https://aclanthology.org/2024.findings-acl.260/)
 
 用户提供的精确题名 “The Final Layer Lies: Unsupervised Hallucination Detection via
@@ -109,7 +115,8 @@ message-passing 的净增益。
 模块的 `compare` 子命令实现了第一层描述性审计：它只在特征已经冻结后读取 held-out
 原图的 `response_label`，输出逐特征两类均值、中位数差、标准化差和单变量 AUROC。
 该入口与 `extract/fit/calibrate/score` 分离，标签不会进入 feature 或 detector
-artifact。
+artifact。调用者还必须显式声明标签代表 `hallucination` 还是
+`model-response-incorrect`；原始 BoolQ 的 Yes/No gold polarity 不能直接作为该标签。
 
 若模型很会区分人工扰动但真实幻觉接近随机，应直接判定 corruption objective 没有
 学到真实错误模式，而不是继续调大 loss 权重。
@@ -133,8 +140,9 @@ choice position 和 rationale 长度。
 
 ## 后续实现优先级
 
-1. 在现有 RAGTruth 正式图/cache 上运行本模块；只用 fit/reference 建模、独立
-   calibration 定阈值、held-out test 评分。
+1. 在现有 RAGTruth 正式图/cache 上运行本模块；先把正式 train 按 `source_id`
+   的固定哈希物化成互斥 fit/calibration（逐文件 hash 与父 manifest 绑定），只用
+   fit/reference 建模、独立 calibration 定阈值、held-out test 评分。
 2. 事后按长度、task、generator 分层连接标签，先判断 52/64/94 维信号是否超过
    简单捷径。
 3. 为 HaluEval QA 和 BoolQ 建立 canonical data adapter、group split 与标签

@@ -44,6 +44,35 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _validated_attention_cache_inventory(
+    attention_cache_dir: Path,
+    *,
+    expected_names: list[str],
+) -> dict[str, Any]:
+    """Return a content-bound inventory only for the exact expected cache set."""
+
+    actual_names = sorted(path.name for path in attention_cache_dir.glob("*.pt"))
+    expected_name_set = set(expected_names)
+    actual_name_set = set(actual_names)
+    if (
+        len(expected_name_set) != len(expected_names)
+        or actual_name_set != expected_name_set
+    ):
+        missing = sorted(expected_name_set - actual_name_set)
+        unexpected = sorted(actual_name_set - expected_name_set)
+        raise ArtifactValidationError(
+            "attention cache artifact set mismatch; "
+            f"missing={missing}, unexpected={unexpected}"
+        )
+    return {
+        "cache_files": len(actual_names),
+        "cache_file_names": actual_names,
+        "cache_files_sha256": {
+            name: _sha256_file(attention_cache_dir / name) for name in actual_names
+        },
+    }
+
+
 def _fingerprint(payload: dict[str, Any]) -> str:
     encoded = json.dumps(
         payload,
@@ -164,8 +193,7 @@ def labels_from_offsets(
     """Map RAGTruth character spans to response-token binary labels."""
     labels = torch.zeros(len(offsets), dtype=torch.float32)
     hallucination_spans = [
-        (int(annotation["start"]), int(annotation["end"]))
-        for annotation in annotations
+        (int(annotation["start"]), int(annotation["end"])) for annotation in annotations
     ]
     for token_index, (token_start, token_end) in enumerate(offsets):
         if token_start == token_end:
@@ -413,9 +441,7 @@ class OriginalHypergraphCollector:
                 :, feature_start : feature_start + self.heads_per_layer
             ] = diagonal
         if self.cache_dtype is not None:
-            self.cached_diagonals.append(
-                diagonal_by_head.to(dtype=self.cache_dtype)
-            )
+            self.cached_diagonals.append(diagonal_by_head.to(dtype=self.cache_dtype))
         if self.cache_dtype is not None and not self.build_graph:
             # Preserve the original row-wise implementation's threshold
             # semantics: half-precision attention is promoted before the
@@ -427,18 +453,13 @@ class OriginalHypergraphCollector:
                 self.sequence_length,
             ).reshape(1, response_length, 1)
             columns = torch.arange(self.sequence_length).reshape(1, 1, -1)
-            cache_mask = (
-                (response_attention > self.cache_floor)
-                & (columns < centers)
-            )
+            cache_mask = (response_attention > self.cache_floor) & (columns < centers)
             row_counts = cache_mask.sum(dim=-1).reshape(-1).to(torch.int64)
             cumulative_counts = row_counts.cumsum(dim=0) + self.cached_nnz
             self.cached_row_ptr.extend(cumulative_counts.tolist())
             nonzero = cache_mask.nonzero(as_tuple=False)
             if nonzero.numel():
-                self.cached_column_indices.append(
-                    nonzero[:, 2].to(torch.int32)
-                )
+                self.cached_column_indices.append(nonzero[:, 2].to(torch.int32))
                 self.cached_values.append(
                     response_attention[cache_mask].to(self.cache_dtype)
                 )
@@ -460,9 +481,7 @@ class OriginalHypergraphCollector:
                         as_tuple=False,
                     ).flatten()
                     if cache_selected.numel():
-                        head_cache_columns.append(
-                            cache_selected.to(torch.int32)
-                        )
+                        head_cache_columns.append(cache_selected.to(torch.int32))
                         head_cache_values.append(
                             row[cache_selected].to(self.cache_dtype)
                         )
@@ -507,9 +526,7 @@ class OriginalHypergraphCollector:
                 )
                 self.member_counts.append(member_count)
             if head_cache_columns:
-                self.cached_column_indices.append(
-                    torch.cat(head_cache_columns)
-                )
+                self.cached_column_indices.append(torch.cat(head_cache_columns))
                 self.cached_values.append(torch.cat(head_cache_values))
             del head_attention
 
@@ -543,9 +560,9 @@ class OriginalHypergraphCollector:
 
         diagonal_by_head = diagonal_by_head.to(torch.float32)
         feature_start = layer_index * self.heads_per_layer
-        self.node_features[
-            :, feature_start : feature_start + self.heads_per_layer
-        ] = diagonal_by_head.transpose(0, 1).clamp(0.0, 1.0)
+        self.node_features[:, feature_start : feature_start + self.heads_per_layer] = (
+            diagonal_by_head.transpose(0, 1).clamp(0.0, 1.0)
+        )
         response_length = self.sequence_length - self.response_idx
 
         for local_head in range(self.heads_per_layer):
@@ -574,9 +591,7 @@ class OriginalHypergraphCollector:
                     torch.full((member_count,), edge_id, dtype=torch.long)
                 )
                 center_attention = diagonal_by_head[local_head, center].reshape(1)
-                attention_values = torch.cat(
-                    [selected_values, center_attention]
-                )
+                attention_values = torch.cat([selected_values, center_attention])
                 mean_value = float(attention_values.mean().item())
                 max_value = float(attention_values.max().item())
                 self.hyperedge_attributes.append(
@@ -589,9 +604,7 @@ class OriginalHypergraphCollector:
                         dtype=torch.float32,
                     )
                 )
-                crosses_prompt = bool(
-                    (selected < self.response_idx).any().item()
-                )
+                crosses_prompt = bool((selected < self.response_idx).any().item())
                 self.hyperedge_marks.append(
                     torch.tensor(
                         [1.0, 0.0] if crosses_prompt else [0.0, 1.0],
@@ -610,9 +623,7 @@ class OriginalHypergraphCollector:
             raise AttentionCaptureError(
                 f"captured layers {self.layers_seen}; expected {expected_layers}"
             )
-        expected_rows = self.total_heads * (
-            self.sequence_length - self.response_idx
-        )
+        expected_rows = self.total_heads * (self.sequence_length - self.response_idx)
         if len(self.cached_diagonals) != self.num_layers:
             raise AttentionCaptureError("the attention cache is incomplete")
         if len(self.cached_row_ptr) != expected_rows + 1:
@@ -730,11 +741,7 @@ def extract_original_hypergraph(
             _inputs: tuple[Any, ...],
             output: Any,
         ) -> Any:
-            if (
-                not isinstance(output, tuple)
-                or len(output) < 2
-                or output[1] is None
-            ):
+            if not isinstance(output, tuple) or len(output) < 2 or output[1] is None:
                 raise AttentionCaptureError(
                     f"layer {layer_index} did not return attention; "
                     "use attn_implementation='eager'"
@@ -749,12 +756,8 @@ def extract_original_hypergraph(
     for layer_index, layer in enumerate(layers):
         self_attention = getattr(layer, "self_attn", None)
         if self_attention is None:
-            raise TypeError(
-                f"decoder layer {layer_index} does not expose self_attn"
-            )
-        handles.append(
-            self_attention.register_forward_hook(make_hook(layer_index))
-        )
+            raise TypeError(f"decoder layer {layer_index} does not expose self_attn")
+        handles.append(self_attention.register_forward_hook(make_hook(layer_index)))
 
     try:
         with torch.inference_mode():
@@ -828,9 +831,7 @@ def validate_graph_artifact(
     }
     missing = sorted(required - graph.keys())
     if missing:
-        raise ArtifactValidationError(
-            "missing graph fields: " + ", ".join(missing)
-        )
+        raise ArtifactValidationError("missing graph fields: " + ", ".join(missing))
     if str(graph["response_id"]) != expected_response_id:
         raise ArtifactValidationError(
             f"response_id={graph['response_id']!r}, expected {expected_response_id!r}"
@@ -848,7 +849,9 @@ def validate_graph_artifact(
     if graph["label_policy"] != LABEL_POLICY:
         raise ArtifactValidationError("label policy mismatch")
     if str(graph.get("quality", "")).casefold() != "good":
-        raise ArtifactValidationError("artifact is not an official good-quality response")
+        raise ArtifactValidationError(
+            "artifact is not an official good-quality response"
+        )
     if expected_source_id is not None and str(graph["source_id"]) != (
         expected_source_id
     ):
@@ -885,10 +888,7 @@ def validate_graph_artifact(
 
     if not 0 < response_idx < num_tokens:
         raise ArtifactValidationError("response_idx is outside the token sequence")
-    if (
-        expected_response_idx is not None
-        and response_idx != int(expected_response_idx)
-    ):
+    if expected_response_idx is not None and response_idx != int(expected_response_idx):
         raise ArtifactValidationError(
             "response_idx differs from fresh full-context tokenization"
         )
@@ -1101,18 +1101,12 @@ def build_extraction_spec(
     model_path = Path(args.model_path).resolve()
     dataset_dir = Path(args.dataset_dir).resolve()
     model_root_files = sorted(path for path in model_path.iterdir() if path.is_file())
-    model_files = {
-        path.name: _sha256_file(path)
-        for path in model_root_files
-    }
+    model_files = {path.name: _sha256_file(path) for path in model_root_files}
     weight_paths = [
         path
         for path in model_root_files
         if path.suffix == ".safetensors"
-        or (
-            path.name.startswith("pytorch_model")
-            and path.suffix == ".bin"
-        )
+        or (path.name.startswith("pytorch_model") and path.suffix == ".bin")
     ]
     if not weight_paths:
         raise FileNotFoundError(
@@ -1163,12 +1157,9 @@ def build_extraction_spec(
         "dataset_files_sha256": dataset_files,
         "model_path": str(model_path),
         "model_files_sha256": model_files,
-        "model_class": (
-            f"{model.__class__.__module__}.{model.__class__.__qualname__}"
-        ),
+        "model_class": (f"{model.__class__.__module__}.{model.__class__.__qualname__}"),
         "tokenizer_class": (
-            f"{tokenizer.__class__.__module__}."
-            f"{tokenizer.__class__.__qualname__}"
+            f"{tokenizer.__class__.__module__}." f"{tokenizer.__class__.__qualname__}"
         ),
         "transformers_version": importlib.metadata.version("transformers"),
         "tokenizers_version": importlib.metadata.version("tokenizers"),
@@ -1245,9 +1236,7 @@ def _complete_graph_metadata(
             "task_type": str(sample["task_type"]),
             "generator_model": str(sample["model"]),
             "quality": sample.get("quality"),
-            "response_label": float(
-                token_labels[response_idx:].any().item()
-            ),
+            "response_label": float(token_labels[response_idx:].any().item()),
             "extraction_fingerprint": extraction_fingerprint,
             "attention_cache_fingerprint": attention_cache_fingerprint,
             "builder_schema": BUILDER_SCHEMA,
@@ -1296,9 +1285,7 @@ def _attention_cache_payload(
         "num_attention_heads": int(diagonal.size(1)),
         "attention_diagonal": diagonal,
         "response_row_ptr": compact_attention["response_row_ptr"],
-        "response_column_indices": compact_attention[
-            "response_column_indices"
-        ],
+        "response_column_indices": compact_attention["response_column_indices"],
         "response_values": compact_attention["response_values"],
         "attention_floor": float(compact_attention["attention_floor"]),
     }
@@ -1380,9 +1367,7 @@ def validate_attention_cache(
     response_tokens = num_tokens - int(response_idx)
     diagonal = torch.as_tensor(cache["attention_diagonal"])
     row_ptr = torch.as_tensor(cache["response_row_ptr"]).flatten()
-    column_indices = torch.as_tensor(
-        cache["response_column_indices"]
-    ).flatten()
+    column_indices = torch.as_tensor(cache["response_column_indices"]).flatten()
     values = torch.as_tensor(cache["response_values"]).flatten()
     if tuple(diagonal.shape) != (
         expected_layers,
@@ -1406,12 +1391,104 @@ def validate_attention_cache(
         or int(column_indices.max().item()) >= num_tokens
     ):
         raise ArtifactValidationError("attention cache column index is invalid")
-    if str(diagonal.dtype) != str(cache["cache_dtype"]) or str(
-        values.dtype
-    ) != str(cache["cache_dtype"]):
+    if str(diagonal.dtype) != str(cache["cache_dtype"]) or str(values.dtype) != str(
+        cache["cache_dtype"]
+    ):
+        raise ArtifactValidationError("attention cache tensor dtype mismatch")
+    if values.dtype not in {torch.float16, torch.bfloat16, torch.float32}:
         raise ArtifactValidationError("attention cache tensor dtype mismatch")
     if not torch.isfinite(diagonal).all() or not torch.isfinite(values).all():
         raise ArtifactValidationError("attention cache contains non-finite values")
+    if bool(((diagonal < 0.0) | (diagonal > 1.0)).any().item()) or bool(
+        ((values < 0.0) | (values > 1.0)).any().item()
+    ):
+        raise ArtifactValidationError("attention cache values are outside [0, 1] range")
+
+    quantized_floor = torch.tensor(
+        float(cache["attention_floor"]),
+        dtype=values.dtype,
+        device=values.device,
+    )
+    if values.numel() and bool((values < quantized_floor).any().item()):
+        raise ArtifactValidationError(
+            "attention cache contains a value below the quantized attention floor"
+        )
+
+    row_counts = (row_ptr[1:] - row_ptr[:-1]).to(torch.int64)
+    row_indices = torch.repeat_interleave(
+        torch.arange(expected_rows, device=values.device),
+        row_counts.to(device=values.device),
+    )
+    cached_columns = column_indices.to(device=values.device, dtype=torch.int64)
+    centers = int(response_idx) + row_indices.remainder(response_tokens)
+    if cached_columns.numel() and bool((cached_columns >= centers).any().item()):
+        raise ArtifactValidationError("attention cache columns violate causal ordering")
+    same_row = row_indices[1:] == row_indices[:-1]
+    if bool((same_row & (cached_columns[1:] <= cached_columns[:-1])).any().item()):
+        raise ArtifactValidationError(
+            "attention cache columns must be unique and sorted within each row"
+        )
+    retained_mass = torch.zeros(
+        expected_rows,
+        dtype=torch.float64,
+        device=values.device,
+    )
+    retained_mass.scatter_add_(0, row_indices, values.to(torch.float64))
+    response_diagonal = (
+        diagonal[:, :, int(response_idx) :]
+        .reshape(-1)
+        .to(device=values.device, dtype=torch.float64)
+    )
+    rounding_tolerance = (
+        torch.finfo(values.dtype).eps + 8.0 * torch.finfo(torch.float32).eps
+    )
+    if bool(
+        (retained_mass + response_diagonal > 1.0 + rounding_tolerance).any().item()
+    ):
+        raise ArtifactValidationError(
+            "attention cache retained row mass plus diagonal exceeds one"
+        )
+
+
+def _load_validated_attention_cache(
+    attention_cache_path: Path,
+    *,
+    expected_fingerprint: str,
+    sample: dict[str, Any],
+    input_ids: torch.Tensor,
+    response_idx: int,
+    token_labels: torch.Tensor,
+    expected_layers: int,
+    expected_heads: int,
+    expected_attention_floor: float,
+) -> dict[str, Any]:
+    """Load one persisted cache and bind it to the exact expected sample."""
+
+    if not attention_cache_path.is_file():
+        raise ArtifactValidationError(
+            f"expected attention cache is missing: {attention_cache_path}"
+        )
+    cache = torch.load(
+        attention_cache_path,
+        map_location="cpu",
+        weights_only=True,
+    )
+    if not isinstance(cache, dict):
+        raise ArtifactValidationError(
+            f"{attention_cache_path} is not an attention cache dictionary"
+        )
+    validate_attention_cache(
+        cache,
+        expected_fingerprint=expected_fingerprint,
+        sample=sample,
+        input_ids=input_ids,
+        response_idx=response_idx,
+        token_labels=token_labels,
+        expected_layers=expected_layers,
+        expected_heads=expected_heads,
+        expected_attention_floor=expected_attention_floor,
+    )
+    return cache
 
 
 def hypergraph_from_attention_cache(
@@ -1437,9 +1514,7 @@ def hypergraph_from_attention_cache(
     )
     diagonal = torch.as_tensor(cache["attention_diagonal"])
     row_ptr = torch.as_tensor(cache["response_row_ptr"]).to(torch.int64)
-    column_indices = torch.as_tensor(
-        cache["response_column_indices"]
-    )
+    column_indices = torch.as_tensor(cache["response_column_indices"])
     values = torch.as_tensor(cache["response_values"])
     rows_per_layer = int(cache["num_attention_heads"]) * (
         diagonal.size(2) - int(cache["response_idx"])
@@ -1449,9 +1524,7 @@ def hypergraph_from_attention_cache(
         row_end = row_start + rows_per_layer
         value_start = int(row_ptr[row_start].item())
         value_end = int(row_ptr[row_end].item())
-        layer_row_ptr = (
-            row_ptr[row_start : row_end + 1] - value_start
-        )
+        layer_row_ptr = row_ptr[row_start : row_end + 1] - value_start
         collector.consume_sparse_layer(
             layer_index,
             diagonal[layer_index],
@@ -1528,17 +1601,8 @@ def build_sample_hypergraph_with_attention_cache(
     validate_context_length(model, input_ids.numel())
     cache_hit = attention_cache_path.is_file()
     if cache_hit:
-        cache = torch.load(
+        cache = _load_validated_attention_cache(
             attention_cache_path,
-            map_location="cpu",
-            weights_only=True,
-        )
-        if not isinstance(cache, dict):
-            raise ArtifactValidationError(
-                f"{attention_cache_path} is not an attention cache dictionary"
-            )
-        validate_attention_cache(
-            cache,
             expected_fingerprint=attention_cache_fingerprint,
             sample=sample,
             input_ids=input_ids,
@@ -1571,6 +1635,17 @@ def build_sample_hypergraph_with_attention_cache(
             token_labels=token_labels,
             attention_cache_fingerprint=attention_cache_fingerprint,
             cache_dtype=attention_cache_dtype,
+        )
+        validate_attention_cache(
+            cache,
+            expected_fingerprint=attention_cache_fingerprint,
+            sample=sample,
+            input_ids=input_ids,
+            response_idx=response_idx,
+            token_labels=token_labels,
+            expected_layers=expected_layers,
+            expected_heads=expected_heads,
+            expected_attention_floor=attention_cache_floor,
         )
         _atomic_torch_save(cache, attention_cache_path)
         # Build from the persisted representation on the first run too, so
@@ -1675,6 +1750,9 @@ def main() -> None:
     )
     attention_cache_fingerprint = _fingerprint(attention_cache_spec)
     attention_manifest_path: Path | None = None
+    expected_cache_names = [
+        f"attention_{_safe_sample_name(sample['id'])}.pt" for sample in samples
+    ]
     if attention_cache_dir is not None:
         attention_cache_dir.mkdir(parents=True, exist_ok=True)
         attention_manifest_path = attention_cache_dir / "manifest.json"
@@ -1685,10 +1763,7 @@ def main() -> None:
                 "attention_cache_fingerprint": attention_cache_fingerprint,
                 "attention_cache_spec": attention_cache_spec,
                 "matched_samples": len(samples),
-                "expected_files": [
-                    f"attention_{_safe_sample_name(sample['id'])}.pt"
-                    for sample in samples
-                ],
+                "expected_files": expected_cache_names,
                 "saved": 0,
                 "reused": 0,
             },
@@ -1708,14 +1783,10 @@ def main() -> None:
         "saved": 0,
         "resumed_valid": 0,
         "attention_cache_dir": (
-            str(attention_cache_dir)
-            if attention_cache_dir is not None
-            else None
+            str(attention_cache_dir) if attention_cache_dir is not None else None
         ),
         "attention_cache_fingerprint": (
-            attention_cache_fingerprint
-            if attention_cache_dir is not None
-            else None
+            attention_cache_fingerprint if attention_cache_dir is not None else None
         ),
         "attention_cache_saved": 0,
         "attention_cache_reused": 0,
@@ -1792,6 +1863,22 @@ def main() -> None:
                     expected_generator_model=str(sample["model"]),
                     expected_tau=args.tau,
                 )
+                if attention_cache_dir is not None:
+                    attention_cache_path = (
+                        attention_cache_dir / f"attention_{sample_name}.pt"
+                    )
+                    _load_validated_attention_cache(
+                        attention_cache_path,
+                        expected_fingerprint=attention_cache_fingerprint,
+                        sample=sample,
+                        input_ids=expected_token_ids,
+                        response_idx=expected_response_idx,
+                        token_labels=expected_y_token,
+                        expected_layers=expected_layers,
+                        expected_heads=expected_heads,
+                        expected_attention_floor=attention_cache_floor,
+                    )
+                    cache_reused += 1
                 resumed += 1
                 continue
 
@@ -1867,9 +1954,7 @@ def main() -> None:
                     {
                         "state": "in_progress",
                         "attention_cache_dir": str(attention_cache_dir),
-                        "attention_cache_fingerprint": (
-                            attention_cache_fingerprint
-                        ),
+                        "attention_cache_fingerprint": (attention_cache_fingerprint),
                         "attention_cache_spec": attention_cache_spec,
                         "matched_samples": len(samples),
                         "saved": cache_saved,
@@ -1907,8 +1992,7 @@ def main() -> None:
                 f"completed {saved + resumed}/{len(samples)} matched samples"
             )
         graph_hashes = {
-            name: _sha256_file(output_dir / name)
-            for name in sorted(actual_names)
+            name: _sha256_file(output_dir / name) for name in sorted(actual_names)
         }
         manifest.update(
             {
@@ -1927,9 +2011,9 @@ def main() -> None:
         manifest.pop("error", None)
         _atomic_json_dump(manifest, manifest_path)
         if attention_manifest_path is not None:
-            cache_names = sorted(
-                path.name
-                for path in attention_cache_dir.glob("attention_*.pt")
+            cache_inventory = _validated_attention_cache_inventory(
+                attention_cache_dir,
+                expected_names=expected_cache_names,
             )
             _atomic_json_dump(
                 {
@@ -1938,8 +2022,7 @@ def main() -> None:
                     "attention_cache_fingerprint": attention_cache_fingerprint,
                     "attention_cache_spec": attention_cache_spec,
                     "matched_samples": len(samples),
-                    "cache_files": len(cache_names),
-                    "cache_file_names": cache_names,
+                    **cache_inventory,
                     "saved": cache_saved,
                     "reused": cache_reused,
                 },

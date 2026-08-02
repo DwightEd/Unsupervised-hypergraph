@@ -48,9 +48,14 @@ def _edge_centers(view: HypergraphView) -> torch.Tensor:
     if not view.num_edges:
         return torch.zeros(0, dtype=torch.long)
     nodes, edges = view.incidence
-    centers = torch.empty(view.num_edges, dtype=torch.long)
-    for edge_id in range(view.num_edges):
-        centers[edge_id] = nodes[edges == edge_id].max()
+    centers = torch.full((view.num_edges,), -1, dtype=torch.long)
+    centers.scatter_reduce_(
+        0,
+        edges,
+        nodes,
+        reduce="amax",
+        include_self=True,
+    )
     return centers
 
 
@@ -81,19 +86,19 @@ def _graph_core(view: HypergraphView) -> torch.Tensor:
     if edge_count:
         nodes, edges = view.incidence
         centers = _edge_centers(view)
-        prompt_members = 0
-        historical_response_members = 0
-        lags = []
-        for edge_id in range(edge_count):
-            members = nodes[edges == edge_id]
-            center = int(centers[edge_id])
-            history = members[members != center]
-            prompt_members += int((history < view.response_idx).sum())
-            historical_response_members += int(
-                ((history >= view.response_idx) & (history < center)).sum()
-            )
-            lags.append((center - history).to(torch.float64) / max(center, 1))
-        lag_values = torch.cat(lags) if lags else torch.zeros(0, dtype=torch.float64)
+        incidence_centers = centers[edges]
+        history_mask = nodes != incidence_centers
+        history_nodes = nodes[history_mask]
+        history_centers = incidence_centers[history_mask]
+        prompt_members = int((history_nodes < view.response_idx).sum())
+        historical_response_members = int(
+            (
+                (history_nodes >= view.response_idx) & (history_nodes < history_centers)
+            ).sum()
+        )
+        lag_values = (history_centers - history_nodes).to(
+            torch.float64
+        ) / history_centers.clamp_min(1).to(torch.float64)
         head_scale = max(flattened_heads - 1, 1)
         head_ids = (view.edge_attr[:, 2].to(torch.float64) * head_scale).round()
         head_ids = head_ids.clamp(0, flattened_heads - 1).to(torch.long)
@@ -103,13 +108,13 @@ def _graph_core(view: HypergraphView) -> torch.Tensor:
         active_head_fraction = float((head_counts > 0).sum()) / flattened_heads
         probabilities = head_counts[head_counts > 0] / edge_count
         entropy = float(-(probabilities * probabilities.log()).sum())
-        normalized_entropy = entropy / math.log(flattened_heads) if flattened_heads > 1 else 0.0
+        normalized_entropy = (
+            entropy / math.log(flattened_heads) if flattened_heads > 1 else 0.0
+        )
         prompt_crossing_fraction = float(view.edge_mark[:, 0].mean())
         unique_centers_fraction = float(torch.unique(centers).numel()) / response_tokens
         lag_mean = float(lag_values.mean()) if lag_values.numel() else 0.0
-        lag_q90 = (
-            float(torch.quantile(lag_values, 0.90)) if lag_values.numel() else 0.0
-        )
+        lag_q90 = float(torch.quantile(lag_values, 0.90)) if lag_values.numel() else 0.0
     else:
         prompt_members = 0
         historical_response_members = 0
@@ -153,7 +158,9 @@ def _graph_core(view: HypergraphView) -> torch.Tensor:
     )
     result = torch.stack(values)
     if result.numel() != 52:
-        raise RuntimeError(f"graph_core_v1 implementation produced {result.numel()} values")
+        raise RuntimeError(
+            f"graph_core_v1 implementation produced {result.numel()} values"
+        )
     return result
 
 
@@ -191,65 +198,96 @@ def _graph_from_cache(
             f"{view.attention_floor}"
         )
     response_tokens = view.response_tokens
-    incidence_nodes = []
-    incidence_edges = []
-    edge_attr = []
-    edge_mark = []
-    member_counts = []
-    edge_id = 0
-    for flat_head in range(view.layout.flattened_heads):
-        layer = flat_head // view.layout.heads
-        head = flat_head % view.layout.heads
-        normalized_head = flat_head / max(view.layout.flattened_heads - 1, 1)
-        for relative_center in range(response_tokens):
-            row = flat_head * response_tokens + relative_center
-            start = int(view.row_ptr[row])
-            end = int(view.row_ptr[row + 1])
-            row_values = view.values[start:end]
-            selected_mask = row_values > tau
-            selected = view.columns[start:end][selected_mask]
-            selected_values = row_values[selected_mask]
-            if not selected.numel():
-                continue
-            center = view.response_idx + relative_center
-            members = torch.cat([selected, selected.new_tensor([center])])
-            incidence_nodes.append(members)
-            incidence_edges.append(
-                torch.full((members.numel(),), edge_id, dtype=torch.long)
-            )
-            member_values = torch.cat(
-                [selected_values, view.diagonal[layer, head, center].reshape(1)]
-            )
-            edge_attr.append(
-                torch.tensor(
-                    [
-                        float(member_values.mean()),
-                        float(member_values.max()),
-                        normalized_head,
-                    ],
-                    dtype=torch.float32,
-                )
-            )
-            edge_mark.append(
-                torch.tensor(
-                    [1.0, 0.0]
-                    if bool((selected < view.response_idx).any())
-                    else [0.0, 1.0],
-                    dtype=torch.float32,
-                )
-            )
-            member_counts.append(float(members.numel()))
-            edge_id += 1
-    if incidence_nodes:
-        incidence = torch.stack(
-            [torch.cat(incidence_nodes), torch.cat(incidence_edges)]
+    row_count = view.layout.flattened_heads * response_tokens
+    cached_counts = view.row_ptr[1:] - view.row_ptr[:-1]
+    cached_rows = torch.repeat_interleave(
+        torch.arange(row_count, dtype=torch.long),
+        cached_counts,
+    )
+    # Compare in the cache view's float32 dtype before any float64 statistics.
+    # This is the same strict threshold operation used by the formal builder.
+    selected_mask = view.values > tau
+    selected_rows = cached_rows[selected_mask]
+    selected_columns = view.columns[selected_mask]
+    selected_values = view.values[selected_mask]
+    selected_counts_by_row = torch.bincount(
+        selected_rows,
+        minlength=row_count,
+    )
+    active_rows = torch.nonzero(
+        selected_counts_by_row,
+        as_tuple=False,
+    ).flatten()
+    edge_count = int(active_rows.numel())
+
+    if edge_count:
+        selected_counts = selected_counts_by_row[active_rows]
+        member_counts_long = selected_counts + 1
+        selected_edge_ids = torch.repeat_interleave(
+            torch.arange(edge_count, dtype=torch.long),
+            selected_counts,
         )
-        attributes = torch.stack(edge_attr)
-        marks = torch.stack(edge_mark)
+        selected_positions = (
+            torch.arange(selected_columns.numel(), dtype=torch.long) + selected_edge_ids
+        )
+        center_positions = member_counts_long.cumsum(dim=0) - 1
+        incidence_nodes = torch.empty(
+            selected_columns.numel() + edge_count,
+            dtype=torch.long,
+        )
+        incidence_nodes[selected_positions] = selected_columns
+
+        flat_heads = active_rows.div(response_tokens, rounding_mode="floor")
+        centers = view.response_idx + active_rows.remainder(response_tokens)
+        layers = flat_heads.div(view.layout.heads, rounding_mode="floor")
+        heads = flat_heads.remainder(view.layout.heads)
+        center_values = view.diagonal[layers, heads, centers]
+        incidence_nodes[center_positions] = centers
+        incidence_edges = torch.repeat_interleave(
+            torch.arange(edge_count, dtype=torch.long),
+            member_counts_long,
+        )
+        incidence = torch.stack([incidence_nodes, incidence_edges])
+
+        member_values = torch.empty(
+            selected_values.numel() + edge_count,
+            dtype=torch.float32,
+        )
+        member_values[selected_positions] = selected_values
+        member_values[center_positions] = center_values
+        member_means = torch.segment_reduce(
+            member_values,
+            "mean",
+            lengths=member_counts_long,
+        )
+        member_maxima = torch.segment_reduce(
+            member_values,
+            "max",
+            lengths=member_counts_long,
+        )
+        normalized_heads = flat_heads.to(torch.float32) / max(
+            view.layout.flattened_heads - 1,
+            1,
+        )
+        attributes = torch.stack(
+            [member_means, member_maxima, normalized_heads],
+            dim=1,
+        )
+        crosses_prompt = torch.segment_reduce(
+            (incidence_nodes < view.response_idx).to(torch.float32),
+            "max",
+            lengths=member_counts_long,
+        ).to(torch.bool)
+        marks = torch.stack(
+            [crosses_prompt, ~crosses_prompt],
+            dim=1,
+        ).to(torch.float32)
+        member_counts = member_counts_long.to(torch.float32)
     else:
         incidence = torch.zeros((2, 0), dtype=torch.long)
         attributes = torch.zeros((0, 3), dtype=torch.float32)
         marks = torch.zeros((0, 2), dtype=torch.float32)
+        member_counts = torch.zeros(0, dtype=torch.float32)
     graph = {
         "x": view.diagonal.permute(2, 0, 1).reshape(
             view.total_tokens,
@@ -258,51 +296,57 @@ def _graph_from_cache(
         "he_incidence_index": incidence,
         "he_attr": attributes,
         "he_mark": marks,
-        "he_member_counts": torch.tensor(member_counts, dtype=torch.float32),
+        "he_member_counts": member_counts,
         "response_idx": view.response_idx,
     }
     return HypergraphView.from_object(graph, layout=view.layout)
 
 
 def _cache_statistics(view: AttentionCacheView, *, tau: float) -> torch.Tensor:
-    densities = []
-    historical_masses = []
-    prompt_masses = []
-    response_masses = []
-    prompt_fractions = []
-    unresolved_mass = []
     response_tokens = view.response_tokens
-    for flat_head in range(view.layout.flattened_heads):
-        layer = flat_head // view.layout.heads
-        head = flat_head % view.layout.heads
-        for relative_center in range(response_tokens):
-            row = flat_head * response_tokens + relative_center
-            start = int(view.row_ptr[row])
-            end = int(view.row_ptr[row + 1])
-            row_values = view.values[start:end].to(torch.float64)
-            row_columns = view.columns[start:end]
-            keep = row_values > tau
-            selected_values = row_values[keep]
-            selected_columns = row_columns[keep]
-            center = view.response_idx + relative_center
-            historical_mass = selected_values.sum()
-            prompt_mass = selected_values[selected_columns < view.response_idx].sum()
-            response_mass = selected_values[
-                (selected_columns >= view.response_idx) & (selected_columns < center)
-            ].sum()
-            densities.append(
-                torch.tensor(selected_values.numel() / center, dtype=torch.float64)
-            )
-            historical_masses.append(historical_mass)
-            prompt_masses.append(prompt_mass)
-            response_masses.append(response_mass)
-            prompt_fractions.append(
-                prompt_mass / historical_mass
-                if float(historical_mass) > 0.0
-                else torch.tensor(0.0, dtype=torch.float64)
-            )
-            diagonal = view.diagonal[layer, head, center].to(torch.float64)
-            unresolved_mass.append((1.0 - diagonal - historical_mass).clamp(0.0, 1.0))
+    row_count = view.layout.flattened_heads * response_tokens
+    cached_counts = view.row_ptr[1:] - view.row_ptr[:-1]
+    cached_rows = torch.repeat_interleave(
+        torch.arange(row_count, dtype=torch.long),
+        cached_counts,
+    )
+    keep = view.values > tau
+    selected_rows = cached_rows[keep]
+    selected_columns = view.columns[keep]
+    selected_values = view.values[keep].to(torch.float64)
+    selected_counts = torch.bincount(
+        selected_rows,
+        minlength=row_count,
+    )
+    centers = view.response_idx + torch.arange(row_count).remainder(response_tokens)
+
+    historical_masses = torch.segment_reduce(
+        selected_values,
+        "sum",
+        lengths=selected_counts,
+    )
+    prompt_masses = torch.segment_reduce(
+        selected_values * (selected_columns < view.response_idx),
+        "sum",
+        lengths=selected_counts,
+    )
+    response_masses = torch.segment_reduce(
+        selected_values
+        * (
+            (selected_columns >= view.response_idx)
+            & (selected_columns < centers[selected_rows])
+        ),
+        "sum",
+        lengths=selected_counts,
+    )
+    densities = selected_counts.to(torch.float64) / centers.to(torch.float64)
+    prompt_fractions = torch.zeros(row_count, dtype=torch.float64)
+    nonzero_mass = historical_masses > 0.0
+    prompt_fractions[nonzero_mass] = (
+        prompt_masses[nonzero_mass] / historical_masses[nonzero_mass]
+    )
+    diagonals = view.diagonal[:, :, view.response_idx :].reshape(-1).to(torch.float64)
+    unresolved_mass = (1.0 - diagonals - historical_masses).clamp(0.0, 1.0)
     groups = (
         densities,
         historical_masses,
@@ -311,7 +355,7 @@ def _cache_statistics(view: AttentionCacheView, *, tau: float) -> torch.Tensor:
         prompt_fractions,
         unresolved_mass,
     )
-    return torch.cat([_stats(torch.stack(group)) for group in groups])
+    return torch.cat([_stats(group) for group in groups])
 
 
 @dataclass(frozen=True)

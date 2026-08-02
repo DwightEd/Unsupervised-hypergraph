@@ -26,6 +26,31 @@ def _vector(values: torch.Tensor, name: str) -> torch.Tensor:
     return tensor
 
 
+def _coordinate_median(values: torch.Tensor) -> torch.Tensor:
+    return torch.quantile(values, 0.5, dim=0)
+
+
+def _robust_location_scale(
+    values: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    location = _coordinate_median(values)
+    absolute_deviation = (values - location).abs()
+    mad_scale = 1.4826 * _coordinate_median(absolute_deviation)
+    standard_scale = values.std(dim=0, unbiased=False)
+    scale = torch.where(mad_scale > eps, mad_scale, standard_scale).clamp_min(eps)
+    return location, scale
+
+
+def _finite_float32(values: torch.Tensor, name: str) -> torch.Tensor:
+    if not torch.isfinite(values).all():
+        raise ValueError(f"{name} produced non-finite float64 values")
+    converted = values.to(torch.float32)
+    if not torch.isfinite(converted).all():
+        raise ValueError(f"{name} exceeds the finite float32 range")
+    return converted
+
+
 class RobustDiagonalDetector:
     """Median/MAD standardized distance with no covariance inversion."""
 
@@ -40,11 +65,7 @@ class RobustDiagonalDetector:
 
     def fit(self, features: torch.Tensor) -> "RobustDiagonalDetector":
         values = _matrix(features)
-        self.location = values.median(dim=0).values
-        absolute_deviation = (values - self.location).abs()
-        self.scale = (1.4826 * absolute_deviation.median(dim=0).values).clamp_min(
-            self.eps
-        )
+        self.location, self.scale = _robust_location_scale(values, self.eps)
         return self
 
     def score_samples(self, features: torch.Tensor) -> torch.Tensor:
@@ -54,7 +75,10 @@ class RobustDiagonalDetector:
         if values.size(1) != self.location.numel():
             raise ValueError("feature dimension does not match fitted detector")
         standardized = (values - self.location) / self.scale
-        return standardized.square().mean(dim=1).sqrt().to(torch.float32)
+        return _finite_float32(
+            standardized.square().mean(dim=1).sqrt(),
+            "robust-diagonal scoring",
+        )
 
     def state_dict(self) -> dict[str, Any]:
         if self.location is None or self.scale is None:
@@ -91,20 +115,28 @@ class ShrinkageMahalanobisDetector:
             raise ValueError("eps must be positive and finite")
         self.shrinkage = float(shrinkage)
         self.eps = float(eps)
+        self.feature_center: torch.Tensor | None = None
+        self.feature_scale: torch.Tensor | None = None
         self.location: torch.Tensor | None = None
         self.cholesky: torch.Tensor | None = None
 
     def fit(self, features: torch.Tensor) -> "ShrinkageMahalanobisDetector":
         values = _matrix(features)
-        self.location = values.mean(dim=0)
-        centered = values - self.location
+        self.feature_center, self.feature_scale = _robust_location_scale(
+            values, self.eps
+        )
+        standardized = (values - self.feature_center) / self.feature_scale
+        self.location = standardized.mean(dim=0)
+        centered = standardized - self.location
         denominator = max(values.size(0) - 1, 1)
         empirical = centered.T @ centered / denominator
         dimension = values.size(1)
         average_variance = empirical.diagonal().mean().clamp_min(self.eps)
         covariance = (1.0 - self.shrinkage) * empirical
-        covariance += self.shrinkage * average_variance * torch.eye(
-            dimension, dtype=torch.float64
+        covariance += (
+            self.shrinkage
+            * average_variance
+            * torch.eye(dimension, dtype=torch.float64)
         )
         covariance.diagonal().add_(self.eps)
         cholesky, info = torch.linalg.cholesky_ex(covariance)
@@ -114,22 +146,38 @@ class ShrinkageMahalanobisDetector:
         return self
 
     def score_samples(self, features: torch.Tensor) -> torch.Tensor:
-        if self.location is None or self.cholesky is None:
+        if (
+            self.feature_center is None
+            or self.feature_scale is None
+            or self.location is None
+            or self.cholesky is None
+        ):
             raise RuntimeError("detector must be fitted before scoring")
         values = _matrix(features)
         if values.size(1) != self.location.numel():
             raise ValueError("feature dimension does not match fitted detector")
-        centered = values - self.location
+        standardized = (values - self.feature_center) / self.feature_scale
+        centered = standardized - self.location
         solved = torch.cholesky_solve(centered.T, self.cholesky).T
         squared_distance = (centered * solved).sum(dim=1).clamp_min(0.0)
-        return squared_distance.sqrt().to(torch.float32)
+        return _finite_float32(
+            squared_distance.sqrt(),
+            "shrinkage-mahalanobis scoring",
+        )
 
     def state_dict(self) -> dict[str, Any]:
-        if self.location is None or self.cholesky is None:
+        if (
+            self.feature_center is None
+            or self.feature_scale is None
+            or self.location is None
+            or self.cholesky is None
+        ):
             raise RuntimeError("cannot serialize an unfitted detector")
         return {
             "shrinkage": self.shrinkage,
             "eps": self.eps,
+            "feature_center": self.feature_center,
+            "feature_scale": self.feature_scale,
             "location": self.location,
             "cholesky": self.cholesky,
         }
@@ -139,13 +187,28 @@ class ShrinkageMahalanobisDetector:
         cls,
         state: dict[str, Any],
     ) -> "ShrinkageMahalanobisDetector":
-        if set(state) != {"shrinkage", "eps", "location", "cholesky"}:
+        if set(state) != {
+            "shrinkage",
+            "eps",
+            "feature_center",
+            "feature_scale",
+            "location",
+            "cholesky",
+        }:
             raise ValueError("invalid shrinkage-mahalanobis detector state")
         detector = cls(
             shrinkage=float(state["shrinkage"]),
             eps=float(state["eps"]),
         )
+        detector.feature_center = _vector(state["feature_center"], "feature_center")
+        detector.feature_scale = _vector(state["feature_scale"], "feature_scale")
         detector.location = _vector(state["location"], "location")
+        if (
+            detector.feature_center.shape != detector.location.shape
+            or detector.feature_scale.shape != detector.location.shape
+            or bool((detector.feature_scale <= 0).any())
+        ):
+            raise ValueError("invalid shrinkage-mahalanobis scaler dimensions")
         cholesky = torch.as_tensor(state["cholesky"]).detach().cpu().to(torch.float64)
         if (
             cholesky.ndim != 2
@@ -153,6 +216,7 @@ class ShrinkageMahalanobisDetector:
             or cholesky.shape[0] != detector.location.numel()
             or not torch.isfinite(cholesky).all()
             or bool((cholesky.diagonal() <= 0).any())
+            or not torch.equal(cholesky, torch.tril(cholesky))
         ):
             raise ValueError("invalid shrinkage-mahalanobis Cholesky factor")
         detector.cholesky = cholesky
@@ -203,4 +267,3 @@ __all__ = [
     "ShrinkageMahalanobisDetector",
     "detector_from_state",
 ]
-

@@ -46,8 +46,7 @@ _CORE_NAMES = (
 _DEPTH_NAMES = tuple(
     f"depth.response_mean.d{index}" for index in range(len(_DEPTH_GRID))
 ) + tuple(
-    f"depth.response_minus_prompt_mean.d{index}"
-    for index in range(len(_DEPTH_GRID))
+    f"depth.response_minus_prompt_mean.d{index}" for index in range(len(_DEPTH_GRID))
 )
 
 _CACHE_NAMES = (
@@ -120,4 +119,3 @@ def get_feature_schema(
 
 
 __all__ = ["FeatureSchema", "get_feature_schema"]
-

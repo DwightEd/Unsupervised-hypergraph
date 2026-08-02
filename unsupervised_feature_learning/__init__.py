@@ -12,6 +12,7 @@ from .detectors import (
     ShrinkageMahalanobisDetector,
 )
 from .schemas import FeatureSchema, get_feature_schema
+from .splits import materialize_reference_splits
 from .views import AttentionCacheView, AttentionLayout, HypergraphView
 
 __all__ = [
@@ -25,4 +26,5 @@ __all__ = [
     "RobustDiagonalDetector",
     "ShrinkageMahalanobisDetector",
     "get_feature_schema",
+    "materialize_reference_splits",
 ]

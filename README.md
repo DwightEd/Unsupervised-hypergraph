@@ -92,7 +92,10 @@ fits robust diagonal or shrinkage-Mahalanobis one-class baselines, calibrates
 on a separate reference split, and scores held-out files without importing
 PyG or reading annotation fields. A detector must record either a
 `clean-reference` or `mostly-normal` assumption; the package does not claim
-prevalence-free semantic anomaly identification.
+prevalence-free semantic anomaly identification. The runner can deterministically
+materialize source-group-disjoint fit/calibration directories from an existing
+formal train directory, so the current train/test builder output is directly
+runnable without inventing a third upstream split.
 
 Run the complete feature audit with
 [`run_unsupervised_feature_audit.sh`](run_unsupervised_feature_audit.sh). The

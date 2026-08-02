@@ -70,35 +70,53 @@ schema hash。改变阈值的特征不能误送给旧 detector。
   证据时，观测分布本身无法告诉算法哪个簇在事实语义上是错误的。
 
 CLI 强制把前两种假设之一写进 detector artifact。阈值必须用独立 calibration
-目录的无标签分数分位数拟合。
+目录的无标签分数分位数拟合。`shrinkage-mahalanobis` 只接受
+`clean-reference`；污染参考应先使用 `robust-diagonal`，并报告污染敏感性。
+
+正式模式还要求每个图目录有完成的 `manifest.json`，图目录另需通过的
+`validation_report.json`；cache manifest 必须有逐文件 `cache_files_sha256`。
+完整 extraction spec 会重新计算 fingerprint，cache 每一行还会验证 floor、因果顺序和
+`retained_mass + diagonal <= 1`。构图/observer compatibility contract、index
+SHA-256 和有序原文件内容摘要会绑定到 feature 与 detector；calibration/test 协议不同
+会直接停止。旧图或合成 smoke data 只能显式加 `--allow-legacy-artifacts`。
 
 ## 一次运行
 
-正式图模式：
+正式图模式可以直接接收 builder 已有的 `train` 与 `test` 目录。脚本会在 run 目录内
+按 `source_id` 的固定哈希把 train 无标签地物化成 fit/calibration；默认用 hardlink，
+不复制大体积 `.pt` 内容，并为两个子集重建带哈希的 manifest/validation report：
 
 ```bash
 cd /path/to/Unsupervised-hypergraph
 
-FIT_INPUT_DIR=/path/to/reference_fit \
-CALIBRATION_INPUT_DIR=/path/to/reference_calibration \
+TRAIN_INPUT_DIR=/path/to/formal_hypergraphs/train \
 TEST_INPUT_DIR=/path/to/held_out_test \
 REFERENCE_ASSUMPTION=mostly-normal \
 INPUT_KIND=graph \
 FEATURE_SCHEMA=graph_depth6_v1 \
+CALIBRATION_FRACTION=0.20 \
+REFERENCE_SPLIT_SEED=20260802 \
 PYTHON_BIN="$(command -v python)" \
 bash ./run_unsupervised_feature_audit.sh
 ```
 
+如果已经有独立的正式 fit/calibration 目录，也可以不设 `TRAIN_INPUT_DIR`，改设
+`FIT_INPUT_DIR` 与 `CALIBRATION_INPUT_DIR`。脚本先解析目录真实路径，再检查
+`response_id`、`source_id`、可用的 `pair_id/group_id`、原文件哈希，以及排除
+ID/标签后的模型输入语义摘要两两无重叠。提取后还会把三份 feature 的有序样本摘要
+与预检查报告二次对账，结果写入 `split_integrity.json`。数据 adapter 仍必须保证这些
+group ID 的语义正确。
+
 从 cache 重建并增加 retained-mass 特征：
 
 ```bash
-FIT_INPUT_DIR=/path/to/cache_fit \
-CALIBRATION_INPUT_DIR=/path/to/cache_calibration \
+TRAIN_INPUT_DIR=/path/to/formal_attention_cache/train \
 TEST_INPUT_DIR=/path/to/cache_test \
 REFERENCE_ASSUMPTION=clean-reference \
 INPUT_KIND=cache \
 FEATURE_SCHEMA=cache_enriched_v1 \
 ATTENTION_TAU=0.01 \
+DETECTOR=shrinkage-mahalanobis \
 bash ./run_unsupervised_feature_audit.sh
 ```
 
@@ -107,7 +125,8 @@ bash ./run_unsupervised_feature_audit.sh
 必须由隔离的评估阶段事后连接标签计算。
 
 要在评分完成后查看真实错误对应哪些 feature 偏移，可单独运行 evaluation-only
-比较。这个命令会读取原图中的 `response_label`，但不写回 feature/detector artifact，
+比较。这个命令会读取原图中的 `response_label`；cache 没有该字段时只在评估入口由
+response 部分 `y_token.any()` 派生。标签不写回 feature/detector artifact，
 也不会被 `fit`、`calibrate` 或 `score` 调用：
 
 ```bash
@@ -115,6 +134,7 @@ python -m unsupervised_feature_learning compare \
   --features outputs/feature_audit/RUN/test.features.pt \
   --index outputs/feature_audit/RUN/test.features.index.jsonl \
   --input-dir /path/to/held_out_test \
+  --label-semantics hallucination \
   --output outputs/feature_audit/RUN/test.feature_comparison.json
 ```
 
@@ -126,6 +146,9 @@ held-out audit split。
 
 ```bash
 python -m unsupervised_feature_learning --help
+python -m unsupervised_feature_learning materialize-reference-splits --help
+python -m unsupervised_feature_learning check-splits --help
+python -m unsupervised_feature_learning verify-split-features --help
 python -m unsupervised_feature_learning extract --help
 python -m unsupervised_feature_learning inspect --help
 python -m unsupervised_feature_learning compare --help
