@@ -177,6 +177,109 @@ def _inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _binary_auc(values: torch.Tensor, labels: torch.Tensor) -> float:
+    """Mann-Whitney AUROC with average ranks for tied feature values."""
+
+    order = torch.argsort(values, stable=True)
+    sorted_values = values[order]
+    ranks = torch.arange(1, values.numel() + 1, dtype=torch.float64)
+    start = 0
+    while start < sorted_values.numel():
+        end = start + 1
+        while end < sorted_values.numel() and bool(
+            sorted_values[end] == sorted_values[start]
+        ):
+            end += 1
+        ranks[start:end] = ranks[start:end].mean()
+        start = end
+    original_ranks = torch.empty_like(ranks)
+    original_ranks[order] = ranks
+    positive_count = int(labels.sum())
+    negative_count = labels.numel() - positive_count
+    rank_sum = original_ranks[labels].sum()
+    auc = (
+        rank_sum - positive_count * (positive_count + 1) / 2
+    ) / (positive_count * negative_count)
+    return float(auc)
+
+
+def _compare(args: argparse.Namespace) -> int:
+    """Post-hoc label audit kept separate from extraction, fit, and scoring."""
+
+    artifact = load_feature_artifact(args.features)
+    values = artifact["values"].to(torch.float64)
+    index_rows = _read_index(Path(args.index), values.size(0))
+    input_dir = Path(args.input_dir).resolve()
+    labels = []
+    for record in index_rows:
+        raw_path = (input_dir / record["relative_path"]).resolve()
+        if not raw_path.is_relative_to(input_dir):
+            raise ValueError("feature index path escapes the declared input directory")
+        raw = _safe_graph_load(raw_path)
+        if "response_label" not in raw:
+            raise KeyError(f"{raw_path} has no response_label for post-hoc evaluation")
+        label = _json_value(raw["response_label"])
+        if label not in (0, 1, False, True):
+            raise ValueError("response_label must be binary for post-hoc evaluation")
+        labels.append(bool(label))
+    label_tensor = torch.tensor(labels, dtype=torch.bool)
+    positive_count = int(label_tensor.sum())
+    negative_count = label_tensor.numel() - positive_count
+    if positive_count == 0 or negative_count == 0:
+        raise ValueError("post-hoc comparison requires both response_label classes")
+
+    comparisons = []
+    for index, name in enumerate(artifact["feature_names"]):
+        column = values[:, index]
+        positive = column[label_tensor]
+        negative = column[~label_tensor]
+        mean_difference = float(positive.mean() - negative.mean())
+        if positive_count + negative_count > 2:
+            pooled_variance = (
+                (positive - positive.mean()).square().sum()
+                + (negative - negative.mean()).square().sum()
+            ) / (positive_count + negative_count - 2)
+        else:
+            pooled_variance = torch.tensor(0.0, dtype=torch.float64)
+        pooled_scale = float(pooled_variance.clamp_min(0.0).sqrt())
+        comparison = {
+            "name": name,
+            "label_zero_mean": float(negative.mean()),
+            "label_one_mean": float(positive.mean()),
+            "mean_difference_label_one_minus_zero": mean_difference,
+            "median_difference_label_one_minus_zero": float(
+                positive.median() - negative.median()
+            ),
+            "standardized_mean_difference": (
+                mean_difference / pooled_scale if pooled_scale > 0.0 else None
+            ),
+            "auc_higher_values_predict_label_one": _binary_auc(
+                column, label_tensor
+            ),
+        }
+        comparisons.append(comparison)
+    ranking = sorted(
+        comparisons,
+        key=lambda row: abs(row["auc_higher_values_predict_label_one"] - 0.5),
+        reverse=True,
+    )
+    report = {
+        "artifact_type": "posthoc_feature_comparison_v1",
+        "label_use": "evaluation_only",
+        "label_field": "response_label",
+        "label_zero_semantics": "correct/non-hallucinated",
+        "label_one_semantics": "hallucinated",
+        "negative_count": negative_count,
+        "positive_count": positive_count,
+        "schema_id": artifact["schema_id"],
+        "schema_sha256": artifact["schema_sha256"],
+        "features": comparisons,
+        "ranked_feature_names": [row["name"] for row in ranking],
+    }
+    _write_json(Path(args.output), report)
+    return 0
+
+
 def _fit(args: argparse.Namespace) -> int:
     artifact = load_feature_artifact(args.features)
     if args.detector == "robust-diagonal":
@@ -265,6 +368,16 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--output", required=True)
     inspect.set_defaults(handler=_inspect)
 
+    compare = subparsers.add_parser(
+        "compare",
+        help="post-hoc feature/label comparison; never called by fit or score",
+    )
+    compare.add_argument("--features", required=True)
+    compare.add_argument("--index", required=True)
+    compare.add_argument("--input-dir", required=True)
+    compare.add_argument("--output", required=True)
+    compare.set_defaults(handler=_compare)
+
     fit = subparsers.add_parser("fit", help="fit a one-class reference model")
     fit.add_argument("--features", required=True)
     fit.add_argument(
@@ -316,4 +429,3 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = ["build_parser", "main"]
-

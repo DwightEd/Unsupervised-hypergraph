@@ -106,6 +106,11 @@ message-passing 的净增益。
 - corruption-vs-clean AUROC 和 real-hallucination-vs-correct AUROC 并列；
 - label shuffle、多个 seed、跨模型和跨数据集迁移。
 
+模块的 `compare` 子命令实现了第一层描述性审计：它只在特征已经冻结后读取 held-out
+原图的 `response_label`，输出逐特征两类均值、中位数差、标准化差和单变量 AUROC。
+该入口与 `extract/fit/calibrate/score` 分离，标签不会进入 feature 或 detector
+artifact。
+
 若模型很会区分人工扰动但真实幻觉接近随机，应直接判定 corruption objective 没有
 学到真实错误模式，而不是继续调大 loss 权重。
 

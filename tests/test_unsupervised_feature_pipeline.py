@@ -152,11 +152,14 @@ def test_cli_extract_inspect_fit_calibrate_and_score(tmp_path):
     graph_dir = tmp_path / "graphs"
     graph_dir.mkdir()
     for index, offset in enumerate((0.0, 0.01, 0.02, 0.03)):
-        torch.save(_small_graph(offset), graph_dir / f"sample_{index}.pt")
+        graph = _small_graph(offset)
+        graph["response_label"] = index % 2
+        torch.save(graph, graph_dir / f"sample_{index}.pt")
 
     features = tmp_path / "features.pt"
     index_path = tmp_path / "features.index.jsonl"
     summary_path = tmp_path / "summary.json"
+    comparison_path = tmp_path / "feature_comparison.json"
     detector_path = tmp_path / "detector.pt"
     calibrated_path = tmp_path / "detector.calibrated.pt"
     scores_path = tmp_path / "scores.jsonl"
@@ -189,6 +192,29 @@ def test_cli_extract_inspect_fit_calibrate_and_score(tmp_path):
     assert summary["artifact_type"] == "feature_summary_v1"
     assert summary["rows"] == 4
     assert len(summary["features"]) == 64
+
+    assert (
+        main(
+            [
+                "compare",
+                "--features",
+                str(features),
+                "--index",
+                str(index_path),
+                "--input-dir",
+                str(graph_dir),
+                "--output",
+                str(comparison_path),
+            ]
+        )
+        == 0
+    )
+    comparison = json.loads(comparison_path.read_text(encoding="utf-8"))
+    assert comparison["artifact_type"] == "posthoc_feature_comparison_v1"
+    assert comparison["label_use"] == "evaluation_only"
+    assert comparison["negative_count"] == comparison["positive_count"] == 2
+    assert len(comparison["features"]) == 64
+    assert "sample_labels" not in comparison
 
     with pytest.raises(SystemExit):
         main(

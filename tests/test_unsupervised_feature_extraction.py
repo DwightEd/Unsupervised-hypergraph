@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from build_ragtruth_hypergraphs import OriginalHypergraphCollector
 from unsupervised_feature_learning.features import ResponseFeatureExtractor
 from unsupervised_feature_learning.schemas import get_feature_schema
 from unsupervised_feature_learning.views import (
@@ -285,6 +286,58 @@ def test_cache_enriched_common_features_match_reconstructed_graph():
     assert cache_vector.values.shape == (94,)
     assert torch.isfinite(cache_vector.values).all()
     assert torch.allclose(cache_vector.values[:64], graph_vector.values, atol=1e-7)
+
+
+def test_feature_extractor_matches_the_formal_builder_cache_contract():
+    token_ids = torch.arange(5, dtype=torch.long)
+    labels = torch.zeros(5, dtype=torch.float32)
+    collector = OriginalHypergraphCollector(
+        response_idx=2,
+        token_ids=token_ids,
+        y_token=labels,
+        num_layers=2,
+        heads_per_layer=2,
+        tau=0.10,
+        cache_dtype=torch.float16,
+        cache_floor=0.05,
+    )
+    for layer in range(2):
+        attention = torch.zeros((1, 2, 5, 5), dtype=torch.float32)
+        for head in range(2):
+            attention[0, head].diagonal().fill_(0.25)
+            attention[0, head, 2, 0] = 0.50
+            attention[0, head, 3, 1] = 0.50
+            attention[0, head, 3, 2] = 0.25
+            attention[0, head, 4, 0] = 0.25
+            attention[0, head, 4, 3] = 0.50
+        collector.consume_layer(layer, attention)
+
+    graph = collector.finalize()
+    graph.update(
+        {
+            "num_attention_layers": 2,
+            "num_attention_heads": 2,
+            "num_flattened_attention_heads": 4,
+        }
+    )
+    cache = collector.attention_cache()
+    cache.update(
+        {
+            "token_ids": token_ids,
+            "y_token": labels,
+            "response_idx": 2,
+            "num_attention_layers": 2,
+            "num_attention_heads": 2,
+        }
+    )
+
+    graph_values = ResponseFeatureExtractor("graph_depth6_v1").transform_one(
+        graph, kind="graph"
+    ).values
+    cache_values = ResponseFeatureExtractor(
+        "cache_enriched_v1", tau=0.10
+    ).transform_one(cache, kind="cache").values
+    assert torch.equal(cache_values[:64], graph_values)
 
 
 def test_empty_hypergraph_produces_finite_features():

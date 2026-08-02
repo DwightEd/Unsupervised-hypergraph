@@ -106,12 +106,29 @@ bash ./run_unsupervised_feature_audit.sh
 `test.scores.jsonl`。这里不读取测试标签，也不声称当前方法已经有效；AUROC/AUPR
 必须由隔离的评估阶段事后连接标签计算。
 
+要在评分完成后查看真实错误对应哪些 feature 偏移，可单独运行 evaluation-only
+比较。这个命令会读取原图中的 `response_label`，但不写回 feature/detector artifact，
+也不会被 `fit`、`calibrate` 或 `score` 调用：
+
+```bash
+python -m unsupervised_feature_learning compare \
+  --features outputs/feature_audit/RUN/test.features.pt \
+  --index outputs/feature_audit/RUN/test.features.index.jsonl \
+  --input-dir /path/to/held_out_test \
+  --output outputs/feature_audit/RUN/test.feature_comparison.json
+```
+
+报告逐特征给出两类均值、中位数差、标准化均值差和单特征 AUROC，用于发现潜在
+错误模式及长度/构图捷径；它是描述性事后分析，不参与方法选择时必须使用真正的
+held-out audit split。
+
 逐条命令可用：
 
 ```bash
 python -m unsupervised_feature_learning --help
 python -m unsupervised_feature_learning extract --help
 python -m unsupervised_feature_learning inspect --help
+python -m unsupervised_feature_learning compare --help
 python -m unsupervised_feature_learning fit --help
 python -m unsupervised_feature_learning calibrate --help
 python -m unsupervised_feature_learning score --help
