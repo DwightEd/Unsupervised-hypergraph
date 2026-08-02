@@ -15,13 +15,14 @@ from typing import Any
 import torch
 
 
-BUILDER_SCHEMA = "original-all-layers-all-heads-full-context-v1"
+BUILDER_SCHEMA = "original-all-layers-all-heads-full-context-v2"
 ATTENTION_CACHE_SCHEMA = "ragtruth-all-layers-all-heads-sparse-response-csr-v1"
 INPUT_POLICY = "full_context_no_truncation"
 CONSTRUCTION_POLICY = "original_layer_head_response_hyperedges"
 ORIGINAL_SYSTEM_PROMPT = "You are a helpful assistant."
 QUALITY_POLICY = "official_good_only"
 LABEL_POLICY = "all_ragtruth_spans_including_implicit_true"
+_ATTENTION_CACHE_BINDING_UNSET = object()
 
 
 class AttentionCaptureError(RuntimeError):
@@ -109,11 +110,13 @@ def _atomic_json_dump(payload: dict[str, Any], path: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
+def _atomic_torch_save(payload: dict[str, Any], path: Path) -> str:
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         torch.save(payload, temporary)
+        payload_sha256 = _sha256_file(temporary)
         os.replace(temporary, path)
+        return payload_sha256
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -793,6 +796,9 @@ def validate_graph_artifact(
     expected_task_type: str | None = None,
     expected_generator_model: str | None = None,
     expected_tau: float | None = None,
+    expected_attention_cache_binding: tuple[str, str] | None | object = (
+        _ATTENTION_CACHE_BINDING_UNSET
+    ),
     require_edges: bool = True,
 ) -> None:
     """Validate tensor structure, provenance, and the no-truncation contract."""
@@ -814,6 +820,8 @@ def validate_graph_artifact(
         "he_member_counts",
         "y_token",
         "extraction_fingerprint",
+        "attention_cache_fingerprint",
+        "attention_cache_sha256",
         "builder_schema",
         "input_policy",
         "construction_policy",
@@ -838,6 +846,32 @@ def validate_graph_artifact(
         )
     if graph["extraction_fingerprint"] != expected_fingerprint:
         raise ArtifactValidationError("extraction fingerprint mismatch")
+    graph_cache_fingerprint = graph["attention_cache_fingerprint"]
+    graph_cache_sha256 = graph["attention_cache_sha256"]
+    if graph_cache_fingerprint is None:
+        if graph_cache_sha256 is not None:
+            raise ArtifactValidationError(
+                "direct graph unexpectedly declares an attention cache hash"
+            )
+    elif not (
+        isinstance(graph_cache_fingerprint, str)
+        and graph_cache_fingerprint
+        and isinstance(graph_cache_sha256, str)
+        and len(graph_cache_sha256) == 64
+        and all(character in "0123456789abcdef" for character in graph_cache_sha256)
+    ):
+        raise ArtifactValidationError("graph attention cache binding is invalid")
+    if expected_attention_cache_binding is not _ATTENTION_CACHE_BINDING_UNSET:
+        if expected_attention_cache_binding is None:
+            if graph_cache_fingerprint is not None or graph_cache_sha256 is not None:
+                raise ArtifactValidationError(
+                    "graph unexpectedly depends on an attention cache"
+                )
+        elif (
+            graph_cache_fingerprint,
+            graph_cache_sha256,
+        ) != expected_attention_cache_binding:
+            raise ArtifactValidationError("graph attention cache SHA-256 mismatch")
     if graph["builder_schema"] != BUILDER_SCHEMA:
         raise ArtifactValidationError("builder schema mismatch")
     if graph["input_policy"] != INPUT_POLICY or bool(graph["was_truncated"]):
@@ -1227,6 +1261,7 @@ def _complete_graph_metadata(
     tau: float,
     extraction_fingerprint: str,
     attention_cache_fingerprint: str | None,
+    attention_cache_sha256: str | None,
 ) -> dict[str, Any]:
     graph.update(
         {
@@ -1239,6 +1274,7 @@ def _complete_graph_metadata(
             "response_label": float(token_labels[response_idx:].any().item()),
             "extraction_fingerprint": extraction_fingerprint,
             "attention_cache_fingerprint": attention_cache_fingerprint,
+            "attention_cache_sha256": attention_cache_sha256,
             "builder_schema": BUILDER_SCHEMA,
             "input_policy": INPUT_POLICY,
             "construction_policy": CONSTRUCTION_POLICY,
@@ -1295,6 +1331,7 @@ def validate_attention_cache(
     cache: dict[str, Any],
     *,
     expected_fingerprint: str,
+    expected_cache_dtype: torch.dtype,
     sample: dict[str, Any],
     input_ids: torch.Tensor,
     response_idx: int,
@@ -1337,12 +1374,20 @@ def validate_attention_cache(
         raise ArtifactValidationError("attention cache schema mismatch")
     if cache["attention_cache_fingerprint"] != expected_fingerprint:
         raise ArtifactValidationError("attention cache fingerprint mismatch")
+    if str(cache["cache_dtype"]) != str(expected_cache_dtype):
+        raise ArtifactValidationError("attention cache configured dtype mismatch")
     if str(cache["response_id"]) != str(sample["id"]):
         raise ArtifactValidationError("attention cache response_id mismatch")
     if str(cache["source_id"]) != str(sample["source_id"]):
         raise ArtifactValidationError("attention cache source_id mismatch")
     if str(cache["split"]) != str(sample["split"]):
         raise ArtifactValidationError("attention cache split mismatch")
+    if str(cache["generator_model"]) != str(sample["model"]):
+        raise ArtifactValidationError("attention cache generator_model mismatch")
+    if str(cache["task_type"]) != str(sample["task_type"]):
+        raise ArtifactValidationError("attention cache task_type mismatch")
+    if cache["quality"] != sample.get("quality"):
+        raise ArtifactValidationError("attention cache quality mismatch")
     if cache["input_policy"] != INPUT_POLICY or bool(cache["was_truncated"]):
         raise ArtifactValidationError("attention cache violates full-context policy")
     cached_token_ids = torch.as_tensor(cache["token_ids"]).flatten().to(torch.long)
@@ -1454,6 +1499,7 @@ def _load_validated_attention_cache(
     attention_cache_path: Path,
     *,
     expected_fingerprint: str,
+    expected_cache_dtype: torch.dtype,
     sample: dict[str, Any],
     input_ids: torch.Tensor,
     response_idx: int,
@@ -1461,13 +1507,14 @@ def _load_validated_attention_cache(
     expected_layers: int,
     expected_heads: int,
     expected_attention_floor: float,
-) -> dict[str, Any]:
-    """Load one persisted cache and bind it to the exact expected sample."""
+) -> tuple[dict[str, Any], str]:
+    """Load one persisted cache and return its validated content and file hash."""
 
     if not attention_cache_path.is_file():
         raise ArtifactValidationError(
             f"expected attention cache is missing: {attention_cache_path}"
         )
+    sha256_before_load = _sha256_file(attention_cache_path)
     cache = torch.load(
         attention_cache_path,
         map_location="cpu",
@@ -1480,6 +1527,7 @@ def _load_validated_attention_cache(
     validate_attention_cache(
         cache,
         expected_fingerprint=expected_fingerprint,
+        expected_cache_dtype=expected_cache_dtype,
         sample=sample,
         input_ids=input_ids,
         response_idx=response_idx,
@@ -1488,7 +1536,12 @@ def _load_validated_attention_cache(
         expected_heads=expected_heads,
         expected_attention_floor=expected_attention_floor,
     )
-    return cache
+    sha256_after_validation = _sha256_file(attention_cache_path)
+    if sha256_before_load != sha256_after_validation:
+        raise ArtifactValidationError(
+            "attention cache changed while it was being validated"
+        )
+    return cache, sha256_after_validation
 
 
 def hypergraph_from_attention_cache(
@@ -1535,6 +1588,46 @@ def hypergraph_from_attention_cache(
     return collector.finalize()
 
 
+def _validate_graph_matches_attention_cache(
+    graph: dict[str, Any],
+    cache: dict[str, Any],
+    *,
+    tau: float,
+) -> None:
+    """Require an existing graph to equal an exact replay of its cache."""
+
+    replay = hypergraph_from_attention_cache(cache, tau=tau)
+    replay_fields = (
+        "response_idx",
+        "token_ids",
+        "x",
+        "he_incidence_index",
+        "he_attr",
+        "he_mark",
+        "he_member_counts",
+        "y_token",
+        "num_attention_layers",
+        "num_attention_heads",
+        "num_flattened_attention_heads",
+    )
+    for field in replay_fields:
+        actual = graph.get(field)
+        expected = replay[field]
+        if torch.is_tensor(expected):
+            matches = (
+                torch.is_tensor(actual)
+                and actual.dtype == expected.dtype
+                and actual.device.type == expected.device.type
+                and torch.equal(actual, expected)
+            )
+        else:
+            matches = actual == expected
+        if not matches:
+            raise ArtifactValidationError(
+                f"graph field {field} does not match attention cache replay"
+            )
+
+
 def build_sample_hypergraph(
     model: torch.nn.Module,
     tokenizer: Any,
@@ -1572,6 +1665,7 @@ def build_sample_hypergraph(
         tau=tau,
         extraction_fingerprint=extraction_fingerprint,
         attention_cache_fingerprint=None,
+        attention_cache_sha256=None,
     )
 
 
@@ -1590,7 +1684,7 @@ def build_sample_hypergraph_with_attention_cache(
     expected_layers: int,
     expected_heads: int,
     pretokenized: tuple[torch.Tensor, int, torch.Tensor] | None = None,
-) -> tuple[dict[str, Any], bool]:
+) -> tuple[dict[str, Any], bool, str]:
     """Load cached attention or create it once, then build the hypergraph."""
 
     input_ids, response_idx, token_labels = (
@@ -1601,9 +1695,10 @@ def build_sample_hypergraph_with_attention_cache(
     validate_context_length(model, input_ids.numel())
     cache_hit = attention_cache_path.is_file()
     if cache_hit:
-        cache = _load_validated_attention_cache(
+        cache, attention_cache_sha256 = _load_validated_attention_cache(
             attention_cache_path,
             expected_fingerprint=attention_cache_fingerprint,
+            expected_cache_dtype=attention_cache_dtype,
             sample=sample,
             input_ids=input_ids,
             response_idx=response_idx,
@@ -1639,6 +1734,7 @@ def build_sample_hypergraph_with_attention_cache(
         validate_attention_cache(
             cache,
             expected_fingerprint=attention_cache_fingerprint,
+            expected_cache_dtype=attention_cache_dtype,
             sample=sample,
             input_ids=input_ids,
             response_idx=response_idx,
@@ -1647,10 +1743,24 @@ def build_sample_hypergraph_with_attention_cache(
             expected_heads=expected_heads,
             expected_attention_floor=attention_cache_floor,
         )
-        _atomic_torch_save(cache, attention_cache_path)
+        saved_cache_sha256 = _atomic_torch_save(cache, attention_cache_path)
+        persisted_cache, attention_cache_sha256 = _load_validated_attention_cache(
+            attention_cache_path,
+            expected_fingerprint=attention_cache_fingerprint,
+            expected_cache_dtype=attention_cache_dtype,
+            sample=sample,
+            input_ids=input_ids,
+            response_idx=response_idx,
+            token_labels=token_labels,
+            expected_layers=expected_layers,
+            expected_heads=expected_heads,
+            expected_attention_floor=attention_cache_floor,
+        )
+        if saved_cache_sha256 != attention_cache_sha256:
+            raise ArtifactValidationError("attention cache changed after atomic save")
         # Build from the persisted representation on the first run too, so
         # every later offline rebuild is byte-for-byte governed by one cache.
-        graph = hypergraph_from_attention_cache(cache, tau=tau)
+        graph = hypergraph_from_attention_cache(persisted_cache, tau=tau)
 
     input_length = int(input_ids.numel())
     return (
@@ -1663,8 +1773,10 @@ def build_sample_hypergraph_with_attention_cache(
             tau=tau,
             extraction_fingerprint=extraction_fingerprint,
             attention_cache_fingerprint=attention_cache_fingerprint,
+            attention_cache_sha256=attention_cache_sha256,
         ),
         cache_hit,
+        attention_cache_sha256,
     )
 
 
@@ -1823,12 +1935,18 @@ def main() -> None:
     resumed = 0
     cache_saved = 0
     cache_reused = 0
+    cache_hashes_seen: dict[str, str] = {}
     active_response_id = ""
     try:
         for sample in tqdm(samples, desc=f"RAGTruth {args.split}"):
             active_response_id = str(sample["id"])
             sample_name = _safe_sample_name(active_response_id)
             output_path = output_dir / f"hypergraph_{sample_name}.pt"
+            attention_cache_path = (
+                attention_cache_dir / f"attention_{sample_name}.pt"
+                if attention_cache_dir is not None
+                else None
+            )
             (
                 expected_token_ids,
                 expected_response_idx,
@@ -1848,6 +1966,26 @@ def main() -> None:
                     raise ArtifactValidationError(
                         f"{output_path} is not a hypergraph dictionary"
                     )
+                cache: dict[str, Any] | None = None
+                if attention_cache_path is None:
+                    expected_cache_binding = None
+                else:
+                    cache, cache_sha256 = _load_validated_attention_cache(
+                        attention_cache_path,
+                        expected_fingerprint=attention_cache_fingerprint,
+                        expected_cache_dtype=attention_cache_dtype,
+                        sample=sample,
+                        input_ids=expected_token_ids,
+                        response_idx=expected_response_idx,
+                        token_labels=expected_y_token,
+                        expected_layers=expected_layers,
+                        expected_heads=expected_heads,
+                        expected_attention_floor=attention_cache_floor,
+                    )
+                    expected_cache_binding = (
+                        attention_cache_fingerprint,
+                        cache_sha256,
+                    )
                 validate_graph_artifact(
                     graph,
                     expected_fingerprint=extraction_fingerprint,
@@ -1862,22 +2000,15 @@ def main() -> None:
                     expected_task_type=str(sample["task_type"]),
                     expected_generator_model=str(sample["model"]),
                     expected_tau=args.tau,
+                    expected_attention_cache_binding=expected_cache_binding,
                 )
-                if attention_cache_dir is not None:
-                    attention_cache_path = (
-                        attention_cache_dir / f"attention_{sample_name}.pt"
+                if cache is not None:
+                    _validate_graph_matches_attention_cache(
+                        graph,
+                        cache,
+                        tau=args.tau,
                     )
-                    _load_validated_attention_cache(
-                        attention_cache_path,
-                        expected_fingerprint=attention_cache_fingerprint,
-                        sample=sample,
-                        input_ids=expected_token_ids,
-                        response_idx=expected_response_idx,
-                        token_labels=expected_y_token,
-                        expected_layers=expected_layers,
-                        expected_heads=expected_heads,
-                        expected_attention_floor=attention_cache_floor,
-                    )
+                    cache_hashes_seen[attention_cache_path.name] = cache_sha256
                     cache_reused += 1
                 resumed += 1
                 continue
@@ -1896,28 +2027,32 @@ def main() -> None:
                         expected_y_token,
                     ),
                 )
+                expected_cache_binding = None
             else:
-                attention_cache_path = (
-                    attention_cache_dir / f"attention_{sample_name}.pt"
+                graph, cache_hit, cache_sha256 = (
+                    build_sample_hypergraph_with_attention_cache(
+                        model,
+                        tokenizer,
+                        sample,
+                        device=device,
+                        tau=args.tau,
+                        extraction_fingerprint=extraction_fingerprint,
+                        attention_cache_path=attention_cache_path,
+                        attention_cache_fingerprint=attention_cache_fingerprint,
+                        attention_cache_dtype=attention_cache_dtype,
+                        attention_cache_floor=attention_cache_floor,
+                        expected_layers=expected_layers,
+                        expected_heads=expected_heads,
+                        pretokenized=(
+                            expected_token_ids,
+                            expected_response_idx,
+                            expected_y_token,
+                        ),
+                    )
                 )
-                graph, cache_hit = build_sample_hypergraph_with_attention_cache(
-                    model,
-                    tokenizer,
-                    sample,
-                    device=device,
-                    tau=args.tau,
-                    extraction_fingerprint=extraction_fingerprint,
-                    attention_cache_path=attention_cache_path,
-                    attention_cache_fingerprint=attention_cache_fingerprint,
-                    attention_cache_dtype=attention_cache_dtype,
-                    attention_cache_floor=attention_cache_floor,
-                    expected_layers=expected_layers,
-                    expected_heads=expected_heads,
-                    pretokenized=(
-                        expected_token_ids,
-                        expected_response_idx,
-                        expected_y_token,
-                    ),
+                expected_cache_binding = (
+                    attention_cache_fingerprint,
+                    cache_sha256,
                 )
                 if cache_hit:
                     cache_reused += 1
@@ -1937,7 +2072,10 @@ def main() -> None:
                 expected_task_type=str(sample["task_type"]),
                 expected_generator_model=str(sample["model"]),
                 expected_tau=args.tau,
+                expected_attention_cache_binding=expected_cache_binding,
             )
+            if attention_cache_path is not None:
+                cache_hashes_seen[attention_cache_path.name] = cache_sha256
             _atomic_torch_save(graph, output_path)
             saved += 1
             manifest.update(
@@ -1994,6 +2132,20 @@ def main() -> None:
         graph_hashes = {
             name: _sha256_file(output_dir / name) for name in sorted(actual_names)
         }
+        cache_inventory: dict[str, Any] | None = None
+        if attention_manifest_path is not None:
+            cache_inventory = _validated_attention_cache_inventory(
+                attention_cache_dir,
+                expected_names=expected_cache_names,
+            )
+            if cache_inventory["cache_files_sha256"] != cache_hashes_seen:
+                raise ArtifactValidationError(
+                    "attention cache files changed after per-sample validation"
+                )
+        elif cache_hashes_seen:
+            raise ArtifactValidationError(
+                "direct extraction unexpectedly recorded attention cache hashes"
+            )
         manifest.update(
             {
                 "state": "complete",
@@ -2004,17 +2156,18 @@ def main() -> None:
                 "failed": 0,
                 "graph_files": len(actual_names),
                 "graph_files_sha256": graph_hashes,
+                "attention_cache_files_sha256": (
+                    dict(sorted(cache_hashes_seen.items()))
+                    if cache_inventory is not None
+                    else None
+                ),
                 "complete_no_truncation": True,
             }
         )
         manifest.pop("failed_response_id", None)
         manifest.pop("error", None)
         _atomic_json_dump(manifest, manifest_path)
-        if attention_manifest_path is not None:
-            cache_inventory = _validated_attention_cache_inventory(
-                attention_cache_dir,
-                expected_names=expected_cache_names,
-            )
+        if attention_manifest_path is not None and cache_inventory is not None:
             _atomic_json_dump(
                 {
                     "state": "complete",

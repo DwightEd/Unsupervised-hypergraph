@@ -76,9 +76,11 @@ CLI 强制把前两种假设之一写进 detector artifact。阈值必须用独�
 正式模式还要求每个图目录有完成的 `manifest.json`，图目录另需通过的
 `validation_report.json`；cache manifest 必须有逐文件 `cache_files_sha256`。
 完整 extraction spec 会重新计算 fingerprint，cache 每一行还会验证 floor、因果顺序和
-`retained_mass + diagonal <= 1`。构图/observer compatibility contract、index
-SHA-256 和有序原文件内容摘要会绑定到 feature 与 detector；calibration/test 协议不同
-会直接停止。旧图或合成 smoke data 只能显式加 `--allow-legacy-artifacts`。
+`retained_mass + diagonal <= 1`。由 cache 构建的每张图还绑定实际 cache 文件的
+SHA-256；断点续跑会同时核对文件哈希和精确构图重放。构图/observer compatibility
+contract、index SHA-256 和有序原文件内容摘要会绑定到 feature 与 detector；
+calibration/test 协议不同会直接停止。旧图或合成 smoke data 只能显式加
+`--allow-legacy-artifacts`。
 
 ## 一次运行
 

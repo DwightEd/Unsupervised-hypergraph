@@ -303,6 +303,7 @@ def _validate_valid_attention_cache(cache, sample, input_ids, token_labels):
     validate_attention_cache(
         cache,
         expected_fingerprint="cache-fingerprint",
+        expected_cache_dtype=torch.float16,
         sample=sample,
         input_ids=input_ids,
         response_idx=2,
@@ -425,6 +426,8 @@ def _valid_graph_artifact():
         "he_member_counts": torch.tensor([2.0]),
         "y_token": torch.tensor([0.0, 0.0, 1.0, 0.0]),
         "extraction_fingerprint": "expected-fingerprint",
+        "attention_cache_fingerprint": None,
+        "attention_cache_sha256": None,
         "builder_schema": ragtruth_builder.BUILDER_SCHEMA,
         "input_policy": ragtruth_builder.INPUT_POLICY,
         "construction_policy": ragtruth_builder.CONSTRUCTION_POLICY,
@@ -810,6 +813,38 @@ def test_attention_cache_rejects_retained_mass_plus_diagonal_above_one():
         )
 
 
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("generator_model", "another-observer"),
+        ("task_type", "Summary"),
+        ("quality", "another-quality"),
+    ],
+)
+def test_attention_cache_rejects_sample_metadata_drift(field, replacement):
+    cache, sample, input_ids, token_labels = _valid_attention_cache()
+    cache[field] = replacement
+
+    with pytest.raises(ArtifactValidationError, match=field):
+        _validate_valid_attention_cache(
+            cache,
+            sample,
+            input_ids,
+            token_labels,
+        )
+
+
+def test_graph_cache_replay_accepts_an_exact_rebuild():
+    cache, _, _, _ = _valid_attention_cache()
+    graph = hypergraph_from_attention_cache(cache, tau=0.01)
+
+    ragtruth_builder._validate_graph_matches_attention_cache(
+        graph,
+        cache,
+        tau=0.01,
+    )
+
+
 @pytest.mark.parametrize("failure", ["diagonal-range", "causal", "duplicate"])
 def test_attention_cache_rejects_impossible_csr_attention_content(failure):
     cache, sample, input_ids, token_labels = _valid_attention_cache()
@@ -931,23 +966,27 @@ def test_cold_attention_cache_constructs_only_the_persisted_final_graph(
         counted_finalize,
     )
 
-    graph, cache_hit = ragtruth_builder.build_sample_hypergraph_with_attention_cache(
-        _FakeObserver(attention),
-        tokenizer,
-        sample,
-        device=torch.device("cpu"),
-        tau=tau,
-        extraction_fingerprint="graph-fingerprint",
-        attention_cache_path=cache_path,
-        attention_cache_fingerprint="cache-fingerprint",
-        attention_cache_dtype=torch.float16,
-        attention_cache_floor=tau,
-        expected_layers=attention.size(0),
-        expected_heads=attention.size(1),
+    graph, cache_hit, cache_sha256 = (
+        ragtruth_builder.build_sample_hypergraph_with_attention_cache(
+            _FakeObserver(attention),
+            tokenizer,
+            sample,
+            device=torch.device("cpu"),
+            tau=tau,
+            extraction_fingerprint="graph-fingerprint",
+            attention_cache_path=cache_path,
+            attention_cache_fingerprint="cache-fingerprint",
+            attention_cache_dtype=torch.float16,
+            attention_cache_floor=tau,
+            expected_layers=attention.size(0),
+            expected_heads=attention.size(1),
+        )
     )
     cache = torch.load(cache_path, map_location="cpu", weights_only=True)
 
     assert cache_hit is False
+    assert cache_sha256 == ragtruth_builder._sha256_file(cache_path)
+    assert graph["attention_cache_sha256"] == cache_sha256
     assert finalize_calls == 1
     for key, expected in expected_cache.items():
         if torch.is_tensor(expected):
@@ -962,6 +1001,58 @@ def test_cold_attention_cache_constructs_only_the_persisted_final_graph(
         "he_member_counts",
     ):
         assert torch.equal(graph[key], expected_graph[key]), key
+
+
+def test_cold_attention_cache_rejects_replacement_after_atomic_save(
+    tmp_path,
+    monkeypatch,
+):
+    attention, tau = _small_all_layer_attention()
+    tokenizer = _CountingTokenizer()
+    sample = {
+        "id": "r1",
+        "source_id": "s1",
+        "model": "llama-2-7b-chat",
+        "split": "train",
+        "task_type": "QA",
+        "quality": "good",
+        "prompt": "question",
+        "response": "abcdef",
+        "labels": [{"start": 2, "end": 4}],
+    }
+    original_atomic_save = ragtruth_builder._atomic_torch_save
+
+    def replace_saved_cache(payload, path):
+        original_sha256 = original_atomic_save(payload, path)
+        replacement = deepcopy(payload)
+        replacement["response_values"][0] = torch.tensor(
+            0.30,
+            dtype=replacement["response_values"].dtype,
+        )
+        torch.save(replacement, path)
+        return original_sha256
+
+    monkeypatch.setattr(
+        ragtruth_builder,
+        "_atomic_torch_save",
+        replace_saved_cache,
+    )
+
+    with pytest.raises(ArtifactValidationError, match="changed after atomic save"):
+        ragtruth_builder.build_sample_hypergraph_with_attention_cache(
+            _FakeObserver(attention),
+            tokenizer,
+            sample,
+            device=torch.device("cpu"),
+            tau=tau,
+            extraction_fingerprint="graph-fingerprint",
+            attention_cache_path=tmp_path / "attention_r1.pt",
+            attention_cache_fingerprint="cache-fingerprint",
+            attention_cache_dtype=torch.float16,
+            attention_cache_floor=tau,
+            expected_layers=attention.size(0),
+            expected_heads=attention.size(1),
+        )
 
 
 def test_cold_attention_cache_reuses_pretokenized_sample(tmp_path):
@@ -984,23 +1075,26 @@ def test_cold_attention_cache_reuses_pretokenized_sample(tmp_path):
         "labels": [{"start": 2, "end": 4}],
     }
 
-    graph, cache_hit = ragtruth_builder.build_sample_hypergraph_with_attention_cache(
-        _FakeObserver(attention),
-        tokenizer,
-        sample,
-        device=torch.device("cpu"),
-        tau=tau,
-        extraction_fingerprint="graph-fingerprint",
-        attention_cache_path=tmp_path / "attention_r1.pt",
-        attention_cache_fingerprint="cache-fingerprint",
-        attention_cache_dtype=torch.float32,
-        attention_cache_floor=tau,
-        expected_layers=attention.size(0),
-        expected_heads=attention.size(1),
-        pretokenized=tokenized,
+    graph, cache_hit, cache_sha256 = (
+        ragtruth_builder.build_sample_hypergraph_with_attention_cache(
+            _FakeObserver(attention),
+            tokenizer,
+            sample,
+            device=torch.device("cpu"),
+            tau=tau,
+            extraction_fingerprint="graph-fingerprint",
+            attention_cache_path=tmp_path / "attention_r1.pt",
+            attention_cache_fingerprint="cache-fingerprint",
+            attention_cache_dtype=torch.float32,
+            attention_cache_floor=tau,
+            expected_layers=attention.size(0),
+            expected_heads=attention.size(1),
+            pretokenized=tokenized,
+        )
     )
 
     assert cache_hit is False
+    assert graph["attention_cache_sha256"] == cache_sha256
     assert tokenizer.calls == 0
     assert torch.equal(graph["token_ids"], tokenized[0])
     assert graph["response_idx"] == tokenized[1]
@@ -1180,9 +1274,19 @@ def test_fresh_extraction_refuses_existing_graph_before_loading_observer(
         ragtruth_builder.main()
 
 
+@pytest.mark.parametrize(
+    ("corruption", "pattern"),
+    [
+        ("response-id", "response_id"),
+        ("dtype", "configured dtype"),
+        ("content", "cache SHA-256"),
+    ],
+)
 def test_resume_existing_graph_revalidates_its_attention_cache(
     tmp_path,
     monkeypatch,
+    corruption,
+    pattern,
 ):
     dataset_dir = tmp_path / "dataset"
     model_path = tmp_path / "model"
@@ -1194,9 +1298,46 @@ def test_resume_existing_graph_revalidates_its_attention_cache(
     (dataset_dir / "response.jsonl").write_text("", encoding="utf-8")
 
     cache, sample, input_ids, token_labels = _valid_attention_cache()
-    cache["response_id"] = "a-different-response"
-    torch.save({}, output_dir / "hypergraph_r1.pt")
-    torch.save(cache, cache_dir / "attention_r1.pt")
+    if corruption == "content":
+        cache["attention_diagonal"][0, 0, 3] = 0.5
+        cache["response_column_indices"][1:] = torch.tensor([0, 2])
+        cache["response_values"][1:] = torch.tensor(
+            [0.3, 0.2],
+            dtype=cache["response_values"].dtype,
+        )
+    cache_path = cache_dir / "attention_r1.pt"
+    torch.save(cache, cache_path)
+    original_cache_sha256 = ragtruth_builder._sha256_file(cache_path)
+    graph = hypergraph_from_attention_cache(deepcopy(cache), tau=0.01)
+    graph = ragtruth_builder._complete_graph_metadata(
+        graph,
+        sample,
+        response_idx=2,
+        token_labels=token_labels,
+        input_length=input_ids.numel(),
+        tau=0.01,
+        extraction_fingerprint="graph-fingerprint",
+        attention_cache_fingerprint="cache-fingerprint",
+        attention_cache_sha256=original_cache_sha256,
+    )
+    if corruption == "response-id":
+        cache["response_id"] = "a-different-response"
+    elif corruption == "dtype":
+        cache["cache_dtype"] = str(torch.float32)
+        cache["attention_diagonal"] = cache["attention_diagonal"].to(torch.float32)
+        cache["response_values"] = cache["response_values"].to(torch.float32)
+    else:
+        cache["response_values"][1:] = torch.tensor(
+            [0.25, 0.25],
+            dtype=cache["response_values"].dtype,
+        )
+        ragtruth_builder._validate_graph_matches_attention_cache(
+            graph,
+            cache,
+            tau=0.01,
+        )
+    torch.save(graph, output_dir / "hypergraph_r1.pt")
+    torch.save(cache, cache_path)
 
     args = SimpleNamespace(
         dataset_dir=dataset_dir,
@@ -1255,18 +1396,13 @@ def test_resume_existing_graph_revalidates_its_attention_cache(
         "validate_context_length",
         lambda *unused_args, **unused_kwargs: None,
     )
-    monkeypatch.setattr(
-        ragtruth_builder,
-        "validate_graph_artifact",
-        lambda *unused_args, **unused_kwargs: None,
-    )
     monkeypatch.setitem(
         sys.modules,
         "tqdm",
         SimpleNamespace(tqdm=lambda values, **unused_kwargs: values),
     )
 
-    with pytest.raises(ArtifactValidationError, match="response_id"):
+    with pytest.raises(ArtifactValidationError, match=pattern):
         ragtruth_builder.main()
 
 
