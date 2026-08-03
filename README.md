@@ -1,5 +1,9 @@
 # Unsupervised HyperCHARM Hallucination Detection
 
+The direct weighted-hypergraph SSL experiment that does not assume a rare
+hallucination class is documented in
+[`hypergraph_ssl/README.md`](hypergraph_ssl/README.md).
+
 This repository converts the original supervised token-level HyperCHARM
 detector into a label-free graph anomaly detector while preserving its
 node-to-hyperedge-to-node equations, parameterization, and checkpoint state
