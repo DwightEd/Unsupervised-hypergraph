@@ -78,6 +78,65 @@ def test_encoder_outputs_graph_and_response_token_embeddings():
     assert bool(((prediction >= 0.0) & (prediction <= 1.0)).all())
 
 
+def test_masked_only_reconstruction_matches_full_decoder_subset():
+    torch.manual_seed(9)
+    batch = collate_graphs([_graph(), _graph("r1")])
+    model = WeightedHypergraphEncoder(
+        node_input_dim=2,
+        attention_layers=1,
+        attention_heads=2,
+        hidden_dim=16,
+        embedding_dim=8,
+        message_passing_steps=1,
+        dropout=0.0,
+    )
+    encoded = model.encode(batch)
+    selected = torch.tensor(
+        [True, False, True, False, False, True] * 2,
+        dtype=torch.bool,
+    )
+
+    full = model.reconstruct_incidence(batch, encoded)
+    masked_only = model.reconstruct_incidence(batch, encoded, selected=selected)
+
+    assert torch.equal(masked_only, full[selected])
+
+
+def test_chunked_incidence_aggregation_matches_single_chunk_encoding():
+    torch.manual_seed(10)
+    batch = collate_graphs([_graph(), _graph("r1")])
+    unchunked = WeightedHypergraphEncoder(
+        node_input_dim=2,
+        attention_layers=1,
+        attention_heads=2,
+        hidden_dim=16,
+        embedding_dim=8,
+        message_passing_steps=2,
+        dropout=0.0,
+        aggregation_chunk_size=100,
+    )
+    chunked = WeightedHypergraphEncoder(
+        node_input_dim=2,
+        attention_layers=1,
+        attention_heads=2,
+        hidden_dim=16,
+        embedding_dim=8,
+        message_passing_steps=2,
+        dropout=0.0,
+        aggregation_chunk_size=2,
+    )
+    chunked.load_state_dict(unchunked.state_dict())
+    unchunked.eval()
+    chunked.eval()
+
+    expected = unchunked.encode(batch)
+    observed = chunked.encode(batch)
+
+    assert torch.allclose(observed.node, expected.node, atol=1e-6)
+    assert torch.allclose(observed.hyperedge, expected.hyperedge, atol=1e-6)
+    assert torch.allclose(observed.graph, expected.graph, atol=1e-6)
+
+
 def test_zero_message_passing_is_a_true_structure_deletion_ablation():
     original = _graph()
     rewired = copy.deepcopy(original)

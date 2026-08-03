@@ -34,5 +34,6 @@ def test_train_cli_exposes_hierarchical_ssl_and_queue_controls():
         "--local-global-weight",
         "--local-global-temperature",
         "--variance-queue-size",
+        "--aggregation-chunk-size",
     ):
         assert option in completed.stdout

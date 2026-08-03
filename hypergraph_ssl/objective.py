@@ -128,15 +128,23 @@ def self_supervised_loss(
     )
     first = model.encode(batch, incidence_weight=masked_first)
     second = model.encode(batch, incidence_weight=masked_second)
-    predicted_first = model.reconstruct_incidence(batch, first)
-    predicted_second = model.reconstruct_incidence(batch, second)
+    predicted_first = model.reconstruct_incidence(
+        batch,
+        first,
+        selected=selected_first,
+    )
+    predicted_second = model.reconstruct_incidence(
+        batch,
+        second,
+        selected=selected_second,
+    )
     reconstruction = 0.5 * (
         F.mse_loss(
-            predicted_first[selected_first],
+            predicted_first,
             batch.incidence_weight[selected_first],
         )
         + F.mse_loss(
-            predicted_second[selected_second],
+            predicted_second,
             batch.incidence_weight[selected_second],
         )
     )

@@ -79,6 +79,7 @@ fi
   --embedding-dim "$EMBEDDING_DIM" \
   --message-passing-steps "$MESSAGE_PASSING_STEPS" \
   --dropout "$DROPOUT" \
+  --aggregation-chunk-size "$AGGREGATION_CHUNK_SIZE" \
   --mask-probability "$MASK_PROBABILITY" \
   --consistency-weight "$CONSISTENCY_WEIGHT" \
   --variance-weight "$VARIANCE_WEIGHT" \

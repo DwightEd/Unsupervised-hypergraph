@@ -23,3 +23,4 @@ def test_partial_hypergraph_ssl_script_runs_label_separated_stages():
     assert '--local-global-weight "$LOCAL_GLOBAL_WEIGHT"' in train_block
     assert '--local-global-temperature "$LOCAL_GLOBAL_TEMPERATURE"' in train_block
     assert '--variance-queue-size "$VARIANCE_QUEUE_SIZE"' in train_block
+    assert '--aggregation-chunk-size "$AGGREGATION_CHUNK_SIZE"' in train_block

@@ -95,6 +95,7 @@ def _train(args: argparse.Namespace) -> None:
         embedding_dim=args.embedding_dim,
         message_passing_steps=args.message_passing_steps,
         dropout=args.dropout,
+        aggregation_chunk_size=args.aggregation_chunk_size,
     )
     config = TrainingConfig(
         epochs=args.epochs,
@@ -268,6 +269,7 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--embedding-dim", type=int, default=64)
     train.add_argument("--message-passing-steps", type=int, default=2)
     train.add_argument("--dropout", type=float, default=0.1)
+    train.add_argument("--aggregation-chunk-size", type=int, default=250_000)
     train.add_argument("--mask-probability", type=float, default=0.2)
     train.add_argument("--consistency-weight", type=float, default=0.1)
     train.add_argument("--variance-weight", type=float, default=0.1)
