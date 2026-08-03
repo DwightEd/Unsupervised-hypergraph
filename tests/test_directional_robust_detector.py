@@ -101,6 +101,16 @@ def test_directional_detector_round_trips_without_a_label_argument() -> None:
     with pytest.raises(TypeError):
         detector.fit(reference, torch.tensor([0, 1, 0]))
 
+    invalid_state = detector.state_dict()
+    invalid_state["feature_names"] = [1, "1", "high-a", "high-b"]
+    with pytest.raises(ValueError, match="feature_names"):
+        detector_from_state(detector.detector_type, invalid_state)
+
+    invalid_state = detector.state_dict()
+    invalid_state["input_dimension"] = 4.5
+    with pytest.raises(ValueError, match="input dimension"):
+        detector_from_state(detector.detector_type, invalid_state)
+
 
 def test_ragtruth_recipe_is_cache_bound_group_balanced_and_excludes_counts() -> None:
     schema = get_feature_schema("cache_enriched_v1", tau=0.01)

@@ -619,7 +619,11 @@ def materialize_exploratory_splits(
             for artifact in partition:
                 destination = output_paths[role] / artifact.name
                 _materialize_file(artifact.path, destination, file_mode=file_mode)
-                if _sha256_file(destination) != artifact.sha256:
+                if file_mode == "hardlink":
+                    content_matches = os.path.samefile(artifact.path, destination)
+                else:
+                    content_matches = _sha256_file(destination) == artifact.sha256
+                if not content_matches:
                     raise ValueError("materialized exploratory file content changed")
     except BaseException:
         for path in reversed(created_paths):

@@ -259,7 +259,11 @@ class DirectionalRobustEnsembleDetector:
         count = indices.numel()
         if direction_values.numel() != count or groups.numel() != count:
             raise ValueError("directional detector vectors must have equal length")
-        if len(feature_names) != count or len(set(feature_names)) != count:
+        if (
+            len(feature_names) != count
+            or not all(isinstance(name, str) and name for name in feature_names)
+            or len(set(feature_names)) != count
+        ):
             raise ValueError("feature_names must be unique and match feature_indices")
         if bool((indices < 0).any()) or torch.unique(indices).numel() != count:
             raise ValueError("feature_indices must be unique and non-negative")
@@ -271,19 +275,21 @@ class DirectionalRobustEnsembleDetector:
         expected_groups = torch.arange(unique_groups.numel(), dtype=torch.long)
         if not torch.equal(unique_groups, expected_groups):
             raise ValueError("group_ids must be contiguous from zero")
-        if len(group_names) != unique_groups.numel() or len(set(group_names)) != len(
-            group_names
+        if (
+            len(group_names) != unique_groups.numel()
+            or not all(isinstance(name, str) and name for name in group_names)
+            or len(set(group_names)) != len(group_names)
         ):
             raise ValueError("group_names must be unique and match group_ids")
-        if not recipe_id or not isinstance(recipe_id, str):
+        if not isinstance(recipe_id, str) or not recipe_id:
             raise ValueError("recipe_id must be a non-empty string")
 
         self.eps = float(eps)
         self.feature_indices = indices
         self.directions = direction_values
         self.group_ids = groups
-        self.feature_names = tuple(str(name) for name in feature_names)
-        self.group_names = tuple(str(name) for name in group_names)
+        self.feature_names = tuple(feature_names)
+        self.group_names = tuple(group_names)
         self.recipe_id = recipe_id
         self.input_dimension: int | None = None
         self.location: torch.Tensor | None = None
@@ -375,7 +381,12 @@ class DirectionalRobustEnsembleDetector:
             group_names=tuple(state["group_names"]),
             recipe_id=str(state["recipe_id"]),
         )
-        input_dimension = int(state["input_dimension"])
+        raw_input_dimension = state["input_dimension"]
+        if isinstance(raw_input_dimension, bool) or not isinstance(
+            raw_input_dimension, int
+        ):
+            raise ValueError("invalid directional detector input dimension")
+        input_dimension = raw_input_dimension
         if input_dimension <= int(detector.feature_indices.max()):
             raise ValueError("invalid directional detector input dimension")
         detector.input_dimension = input_dimension
