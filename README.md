@@ -235,3 +235,8 @@ post-hoc AUROC/AUPR evaluation, see
 [REMOTE_RUN_RAGTRUTH.md](REMOTE_RUN_RAGTRUTH.md). For the exact
 loss and score definitions, see
 [UNSUPERVISED_HYPERGRAPH.md](UNSUPERVISED_HYPERGRAPH.md).
+
+For the label-free, group-balanced detector derived from the current RAGTruth
+partial-cache graph-property audit, including a script that runs before the
+cache is complete, see
+[DIRECTIONAL_UNSUPERVISED_PILOT.md](DIRECTIONAL_UNSUPERVISED_PILOT.md).

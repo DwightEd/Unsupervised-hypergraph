@@ -144,6 +144,10 @@ python -m unsupervised_feature_learning compare \
 错误模式及长度/构图捷径；它是描述性事后分析，不参与方法选择时必须使用真正的
 held-out audit split。
 
+基于 RAGTruth partial-cache 属性审计冻结的三视图方向稳健集成器、partial snapshot
+直接运行脚本和正式缓存协议见
+[DIRECTIONAL_UNSUPERVISED_PILOT.md](../DIRECTIONAL_UNSUPERVISED_PILOT.md)。
+
 逐条命令可用：
 
 ```bash
@@ -154,9 +158,11 @@ python -m unsupervised_feature_learning verify-split-features --help
 python -m unsupervised_feature_learning extract --help
 python -m unsupervised_feature_learning inspect --help
 python -m unsupervised_feature_learning compare --help
+python -m unsupervised_feature_learning compare-scores --help
 python -m unsupervised_feature_learning fit --help
 python -m unsupervised_feature_learning calibrate --help
 python -m unsupervised_feature_learning score --help
+python -m unsupervised_feature_learning materialize-exploratory-splits --help
 ```
 
 方法选择、公开论文协议和后续 HaluEval QA/BoolQ 研究顺序见

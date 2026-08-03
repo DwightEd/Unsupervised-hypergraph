@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
-import hashlib
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -1231,3 +1231,128 @@ def test_partial_cache_pilot_shell_documents_its_exploratory_contract():
     bash = shutil.which("bash")
     if bash:
         subprocess.run([bash, "-n", str(script)], check=True)
+
+
+def test_directional_partial_pilot_shell_is_source_split_and_label_isolated():
+    project_root = Path(__file__).resolve().parents[1]
+    script = project_root / "run_partial_directional_unsupervised_pilot.sh"
+    contents = script.read_text(encoding="utf-8")
+
+    assert "set -euo pipefail" in contents
+    assert "PILOT_DIR" in contents
+    assert "frozen_input" in contents
+    assert "materialize-exploratory-splits" in contents
+    assert "check-splits" in contents
+    assert "verify-split-features" in contents
+    assert "directional-robust-ensemble" in contents
+    assert "ragtruth-attention-pattern-v1" in contents
+    assert "--allow-legacy-artifacts" in contents
+    for command in (" fit ", " calibrate ", " score ", " compare-scores "):
+        assert command in contents
+    assert contents.index(" score ") < contents.index(" compare-scores ")
+    assert "y_token" not in contents
+    assert "response_label" not in contents
+
+    bash = shutil.which("bash")
+    if bash:
+        subprocess.run([bash, "-n", str(script)], check=True)
+
+
+def test_directional_partial_pilot_shell_runs_end_to_end(tmp_path):
+    project_root = Path(__file__).resolve().parents[1]
+    script = project_root / "run_partial_directional_unsupervised_pilot.sh"
+    bash = shutil.which("bash")
+    if bash is None and os.name == "nt":
+        candidate = Path("C:/Program Files/Git/bin/bash.exe")
+        bash = str(candidate) if candidate.is_file() else None
+    if bash is None:
+        pytest.skip("bash is unavailable")
+
+    def bash_path(path: Path) -> str:
+        if os.name != "nt":
+            return str(path)
+        result = subprocess.run(
+            [bash, "-lc", 'cygpath -u "$1"', "_", str(path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip()
+
+    pilot_dir = tmp_path / "partial-pilot"
+    snapshot = pilot_dir / "frozen_input"
+    pilot_dir.mkdir()
+    _write_formal_cache_directory(snapshot)
+    base_path = snapshot / "attention_formal.pt"
+    base = torch.load(base_path, map_location="cpu", weights_only=True)
+    base_path.unlink()
+    for source_index in range(6):
+        for label in (0, 1):
+            index = 2 * source_index + label
+            cache = dict(base)
+            cache["source_id"] = f"source-{source_index}"
+            cache["response_id"] = f"response-{index}"
+            cache["token_ids"] = torch.as_tensor(base["token_ids"]).clone()
+            cache["token_ids"][-1] += index
+            cache["attention_diagonal"] = torch.as_tensor(
+                base["attention_diagonal"]
+            ).clone()
+            cache["attention_diagonal"][..., 2:] += 0.005 * index
+            cache["y_token"] = torch.zeros_like(base["y_token"])
+            cache["y_token"][-1] = label
+            torch.save(cache, snapshot / f"attention_{index:03d}.pt")
+
+    partial_features = pilot_dir / "partial.features.pt"
+    partial_index = pilot_dir / "partial.features.index.jsonl"
+    assert (
+        main(
+            [
+                "extract",
+                "--input-dir",
+                str(snapshot),
+                "--kind",
+                "cache",
+                "--schema",
+                "cache_enriched_v1",
+                "--tau",
+                "0.05",
+                "--output",
+                str(partial_features),
+                "--index-output",
+                str(partial_index),
+                "--allow-legacy-artifacts",
+            ]
+        )
+        == 0
+    )
+
+    output_dir = tmp_path / "directional-output"
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "PYTHON_BIN": bash_path(Path(sys.executable)),
+            "PILOT_DIR": bash_path(pilot_dir),
+            "OUTPUT_DIR": bash_path(output_dir),
+            "REFERENCE_SPLIT_SEED": "23",
+        }
+    )
+    completed = subprocess.run(
+        [bash, bash_path(script)],
+        cwd=project_root,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(
+        (output_dir / "test.score_comparison.json").read_text(encoding="utf-8")
+    )
+    assert report["negative_count"] == report["positive_count"]
+    assert set(report["components"]) == {
+        "attention_dispersion",
+        "grounding_balance",
+        "concentration_locality",
+    }
+    assert (output_dir / "split_integrity.json").is_file()
+    assert (output_dir / "detector.calibrated.pt").is_file()
