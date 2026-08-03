@@ -119,6 +119,7 @@ def test_fit_encoder_runs_label_free_epoch_and_restores_best_state(tmp_path):
         dropout=0.0,
     )
     before = {name: value.detach().clone() for name, value in model.state_dict().items()}
+    observed_epochs = []
 
     result = fit_encoder(
         model,
@@ -135,12 +136,14 @@ def test_fit_encoder_runs_label_free_epoch_and_restores_best_state(tmp_path):
             variance_weight=0.1,
             seed=7,
         ),
+        on_epoch=observed_epochs.append,
     )
 
     assert len(result.history) == 1
     assert result.history[0]["train_total"] >= 0
     assert result.history[0]["validation_total"] >= 0
     assert result.best_epoch == 1
+    assert observed_epochs == result.history
     assert any(
         not torch.equal(before[name], value)
         for name, value in model.state_dict().items()

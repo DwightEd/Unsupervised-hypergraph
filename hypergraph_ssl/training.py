@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -112,6 +113,7 @@ def fit_encoder(
     *,
     device: torch.device,
     config: TrainingConfig,
+    on_epoch: Callable[[dict[str, float | int]], None] | None = None,
 ) -> TrainingResult:
     """Fit without opening or accepting any evaluation-label artifact."""
 
@@ -154,6 +156,8 @@ def fit_encoder(
             {f"validation_{name}": value for name, value in validation_metrics.items()}
         )
         history.append(row)
+        if on_epoch is not None:
+            on_epoch(dict(row))
         validation_loss = validation_metrics["total"]
         if validation_loss < best_loss:
             best_loss = validation_loss
