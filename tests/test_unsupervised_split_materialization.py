@@ -9,7 +9,10 @@ import pytest
 import torch
 
 from unsupervised_feature_learning.cli import main
-from unsupervised_feature_learning.splits import materialize_reference_splits
+from unsupervised_feature_learning.splits import (
+    materialize_exploratory_splits,
+    materialize_reference_splits,
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -119,6 +122,112 @@ def _artifact_sources(directory: Path) -> dict[str, str]:
         artifact = torch.load(path, map_location="cpu", weights_only=True)
         result[path.name] = str(artifact["source_id"])
     return result
+
+
+def test_exploratory_split_is_three_way_source_disjoint_and_label_blind(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "partial-snapshot"
+    source.mkdir()
+    for index in range(12):
+        torch.save(
+            {
+                "source_id": f"source-{index // 2}",
+                "response_id": f"response-{index}",
+                "response_label": index % 2,
+                "payload": torch.tensor([float(index)]),
+            },
+            source / f"attention_{index:03d}.pt",
+        )
+
+    fit = tmp_path / "fit"
+    calibration = tmp_path / "calibration"
+    test = tmp_path / "test"
+    result = materialize_exploratory_splits(
+        source,
+        fit,
+        calibration,
+        test,
+        calibration_fraction=0.2,
+        test_fraction=0.2,
+        seed=71,
+        file_mode="hardlink",
+    )
+
+    source_sets = [set(_artifact_sources(path).values()) for path in (fit, calibration, test)]
+    assert all(source_set for source_set in source_sets)
+    assert source_sets[0].isdisjoint(source_sets[1])
+    assert source_sets[0].isdisjoint(source_sets[2])
+    assert source_sets[1].isdisjoint(source_sets[2])
+    assert sum(result["file_counts"].values()) == 12
+    assert result["artifact_type"] == "exploratory_three_way_split_v1"
+    assert result["warning"] == "exploratory_only_incomplete_source_inventory"
+    assert "label" not in repr(result).lower()
+    assert not any((path / "manifest.json").exists() for path in (fit, calibration, test))
+
+    for directory in (fit, calibration, test):
+        for path in directory.glob("*.pt"):
+            assert os.path.samefile(source / path.name, path)
+
+
+def test_exploratory_split_rejects_fractions_without_a_fit_partition(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "partial-snapshot"
+    source.mkdir()
+    torch.save(
+        {"source_id": "source", "response_id": "response"},
+        source / "one.pt",
+    )
+    with pytest.raises(ValueError, match="sum to less than one"):
+        materialize_exploratory_splits(
+            source,
+            tmp_path / "fit",
+            tmp_path / "calibration",
+            tmp_path / "test",
+            calibration_fraction=0.5,
+            test_fraction=0.5,
+            seed=7,
+        )
+
+
+def test_cli_materializes_exploratory_three_way_split(tmp_path: Path) -> None:
+    source = tmp_path / "partial-snapshot"
+    source.mkdir()
+    for index in range(6):
+        torch.save(
+            {
+                "source_id": f"source-{index}",
+                "response_id": f"response-{index}",
+            },
+            source / f"attention_{index:03d}.pt",
+        )
+    output = tmp_path / "split.json"
+    assert (
+        main(
+            [
+                "materialize-exploratory-splits",
+                "--source-dir",
+                str(source),
+                "--fit-dir",
+                str(tmp_path / "fit"),
+                "--calibration-dir",
+                str(tmp_path / "calibration"),
+                "--test-dir",
+                str(tmp_path / "test"),
+                "--calibration-fraction",
+                "0.2",
+                "--test-fraction",
+                "0.2",
+                "--seed",
+                "19",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(output.read_text(encoding="utf-8"))["status"] == "complete"
 
 
 def test_graph_materialization_is_deterministic_grouped_and_content_bound(

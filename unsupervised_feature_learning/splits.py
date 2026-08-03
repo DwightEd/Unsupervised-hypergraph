@@ -8,18 +8,17 @@ labels or rewrite tensor payloads.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import shutil
-from typing import Any, Literal
 import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
 
 import torch
-
 
 ArtifactKind = Literal["graph", "cache"]
 FileMode = Literal["hardlink", "copy"]
@@ -473,4 +472,182 @@ def materialize_reference_splits(
     }
 
 
-__all__ = ["materialize_reference_splits"]
+def _load_exploratory_artifacts(source: Path) -> tuple[_SourceArtifact, ...]:
+    paths = sorted(source.glob("*.pt"), key=lambda path: path.name)
+    if not paths:
+        raise ValueError("exploratory source directory contains no tensor artifacts")
+    artifacts = []
+    response_ids = set()
+    for path in paths:
+        raw = _load_tensor_dictionary(path)
+        source_id = raw.get("source_id")
+        response_id = raw.get("response_id")
+        if not isinstance(source_id, str) or not source_id:
+            raise ValueError("exploratory tensor artifact has no non-empty source_id")
+        if not isinstance(response_id, str) or not response_id:
+            raise ValueError("exploratory tensor artifact has no non-empty response_id")
+        if response_id in response_ids:
+            raise ValueError("exploratory tensor artifacts contain duplicate response_id")
+        response_ids.add(response_id)
+        artifacts.append(
+            _SourceArtifact(
+                path=path,
+                name=path.name,
+                source_id=source_id,
+                response_id=response_id,
+                sha256=_sha256_file(path),
+            )
+        )
+    return tuple(artifacts)
+
+
+def _three_way_partitions(
+    artifacts: tuple[_SourceArtifact, ...],
+    *,
+    calibration_fraction: float,
+    test_fraction: float,
+    seed: int,
+) -> dict[str, tuple[_SourceArtifact, ...]]:
+    grouped: dict[str, list[_SourceArtifact]] = {}
+    for artifact in artifacts:
+        grouped.setdefault(artifact.source_id, []).append(artifact)
+    ranked_sources = sorted(
+        grouped,
+        key=lambda source_id: _rank_source_id(source_id, seed=seed),
+    )
+    calibration_groups = math.floor(
+        len(ranked_sources) * calibration_fraction + 0.5
+    )
+    test_groups = math.floor(len(ranked_sources) * test_fraction + 0.5)
+    if (
+        calibration_groups <= 0
+        or test_groups <= 0
+        or calibration_groups + test_groups >= len(ranked_sources)
+    ):
+        raise ValueError("split would create an empty exploratory partition")
+    test_ids = set(ranked_sources[:test_groups])
+    calibration_ids = set(
+        ranked_sources[test_groups : test_groups + calibration_groups]
+    )
+    partitions = {
+        "fit": tuple(
+            artifact
+            for artifact in artifacts
+            if artifact.source_id not in test_ids | calibration_ids
+        ),
+        "calibration": tuple(
+            artifact
+            for artifact in artifacts
+            if artifact.source_id in calibration_ids
+        ),
+        "test": tuple(
+            artifact for artifact in artifacts if artifact.source_id in test_ids
+        ),
+    }
+    if any(not partition for partition in partitions.values()):
+        raise ValueError("split would create an empty exploratory partition")
+    return partitions
+
+
+def materialize_exploratory_splits(
+    source_dir: str | Path,
+    fit_dir: str | Path,
+    calibration_dir: str | Path,
+    test_dir: str | Path,
+    *,
+    calibration_fraction: float,
+    test_fraction: float,
+    seed: int,
+    file_mode: FileMode = "hardlink",
+) -> dict[str, Any]:
+    """Split a frozen incomplete snapshot without claiming formal completeness.
+
+    Only ``source_id`` and ``response_id`` are consulted.  Output directories
+    deliberately receive no formal manifest and must be consumed in explicit
+    legacy/exploratory mode.
+    """
+
+    if file_mode not in {"hardlink", "copy"}:
+        raise ValueError("file_mode must be 'hardlink' or 'copy'")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError("seed must be an integer")
+    try:
+        calibration = float(calibration_fraction)
+        test = float(test_fraction)
+    except (TypeError, ValueError) as error:
+        raise TypeError("split fractions must be numeric") from error
+    if not all(math.isfinite(value) and value > 0.0 for value in (calibration, test)):
+        raise ValueError("split fractions must be positive and finite")
+    if calibration + test >= 1.0:
+        raise ValueError("calibration and test fractions must sum to less than one")
+
+    source_path = Path(source_dir).resolve(strict=True)
+    if not source_path.is_dir():
+        raise ValueError("source_dir must be a directory")
+    output_paths = {
+        "fit": Path(fit_dir).resolve(strict=False),
+        "calibration": Path(calibration_dir).resolve(strict=False),
+        "test": Path(test_dir).resolve(strict=False),
+    }
+    paths = (source_path, *output_paths.values())
+    if len(set(paths)) != len(paths):
+        raise ValueError("source and exploratory output directories must be distinct")
+    for output in output_paths.values():
+        if _is_within(output, source_path):
+            raise ValueError("exploratory outputs must not be inside the source")
+        if os.path.lexists(output):
+            raise FileExistsError(f"output already exists: {output}")
+    outputs = tuple(output_paths.values())
+    for left_index, left in enumerate(outputs):
+        for right in outputs[left_index + 1 :]:
+            if _is_within(left, right) or _is_within(right, left):
+                raise ValueError("exploratory outputs must not contain one another")
+
+    artifacts = _load_exploratory_artifacts(source_path)
+    partitions = _three_way_partitions(
+        artifacts,
+        calibration_fraction=calibration,
+        test_fraction=test,
+        seed=seed,
+    )
+    created_paths: list[Path] = []
+    try:
+        for path in output_paths.values():
+            path.mkdir(parents=True, exist_ok=False)
+            created_paths.append(path)
+        for role, partition in partitions.items():
+            for artifact in partition:
+                destination = output_paths[role] / artifact.name
+                _materialize_file(artifact.path, destination, file_mode=file_mode)
+                if _sha256_file(destination) != artifact.sha256:
+                    raise ValueError("materialized exploratory file content changed")
+    except BaseException:
+        for path in reversed(created_paths):
+            if path.is_dir():
+                shutil.rmtree(path)
+        raise
+
+    return {
+        "artifact_type": "exploratory_three_way_split_v1",
+        "status": "complete",
+        "warning": "exploratory_only_incomplete_source_inventory",
+        "source_dir": str(source_path),
+        "grouping_key": "source_id",
+        "fit_dir": str(output_paths["fit"]),
+        "calibration_dir": str(output_paths["calibration"]),
+        "test_dir": str(output_paths["test"]),
+        "file_counts": {
+            role: len(partition) for role, partition in partitions.items()
+        },
+        "group_counts": {
+            role: len({artifact.source_id for artifact in partition})
+            for role, partition in partitions.items()
+        },
+        "seed": seed,
+        "calibration_fraction": calibration,
+        "test_fraction": test,
+        "file_mode": file_mode,
+    }
+
+
+__all__ = ["materialize_exploratory_splits", "materialize_reference_splits"]

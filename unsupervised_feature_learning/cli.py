@@ -30,7 +30,7 @@ from .detectors import (
 from .features import ResponseFeatureExtractor
 from .recipes import RAGTRUTH_ATTENTION_PATTERN_V1, build_directional_detector
 from .schemas import get_feature_schema
-from .splits import materialize_reference_splits
+from .splits import materialize_exploratory_splits, materialize_reference_splits
 from .views import AttentionCacheView, HypergraphView
 
 _GRAPH_FILE_CONTRACT_FIELDS = (
@@ -1012,6 +1012,21 @@ def _materialize_reference_splits(args: argparse.Namespace) -> int:
     return 0
 
 
+def _materialize_exploratory_splits(args: argparse.Namespace) -> int:
+    result = materialize_exploratory_splits(
+        args.source_dir,
+        args.fit_dir,
+        args.calibration_dir,
+        args.test_dir,
+        calibration_fraction=args.calibration_fraction,
+        test_fraction=args.test_fraction,
+        seed=args.seed,
+        file_mode=args.file_mode,
+    )
+    _write_json(Path(args.output), result)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Label-isolated attention-hypergraph feature learning"
@@ -1144,6 +1159,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     materialize.add_argument("--output", required=True)
     materialize.set_defaults(handler=_materialize_reference_splits)
+
+    exploratory = subparsers.add_parser(
+        "materialize-exploratory-splits",
+        help="source-group split a frozen incomplete snapshot into three parts",
+    )
+    exploratory.add_argument("--source-dir", required=True)
+    exploratory.add_argument("--fit-dir", required=True)
+    exploratory.add_argument("--calibration-dir", required=True)
+    exploratory.add_argument("--test-dir", required=True)
+    exploratory.add_argument("--calibration-fraction", required=True, type=float)
+    exploratory.add_argument("--test-fraction", required=True, type=float)
+    exploratory.add_argument("--seed", required=True, type=int)
+    exploratory.add_argument(
+        "--file-mode",
+        choices=("hardlink", "copy"),
+        default="hardlink",
+    )
+    exploratory.add_argument("--output", required=True)
+    exploratory.set_defaults(handler=_materialize_exploratory_splits)
     return parser
 
 
