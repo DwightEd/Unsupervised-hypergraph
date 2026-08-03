@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
-import math
 import hashlib
 import json
+import math
 import os
+import uuid
 from pathlib import Path
 from typing import Any
-import uuid
 
 import torch
 
 from .detectors import (
+    DirectionalRobustEnsembleDetector,
     RobustDiagonalDetector,
     ShrinkageMahalanobisDetector,
     detector_from_state,
 )
 from .schemas import FeatureSchema, get_feature_schema
-
 
 _REFERENCE_ASSUMPTIONS = {"clean-reference", "mostly-normal"}
 _FEATURE_KEYS = {
@@ -188,7 +188,11 @@ def load_feature_artifact(path: str | Path) -> dict[str, Any]:
 
 def _detector_payload(
     *,
-    detector: RobustDiagonalDetector | ShrinkageMahalanobisDetector,
+    detector: (
+        RobustDiagonalDetector
+        | ShrinkageMahalanobisDetector
+        | DirectionalRobustEnsembleDetector
+    ),
     schema_sha256: str,
     schema_id: str,
     reference_assumption: str,
@@ -252,7 +256,11 @@ def _validate_detector_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
 def save_detector_artifact(
     path: str | Path,
     *,
-    detector: RobustDiagonalDetector | ShrinkageMahalanobisDetector,
+    detector: (
+        RobustDiagonalDetector
+        | ShrinkageMahalanobisDetector
+        | DirectionalRobustEnsembleDetector
+    ),
     schema_sha256: str,
     schema_id: str,
     reference_assumption: str,
@@ -279,7 +287,11 @@ def load_detector_artifact(path: str | Path) -> dict[str, Any]:
 
 def detector_from_artifact(
     artifact: dict[str, Any],
-) -> RobustDiagonalDetector | ShrinkageMahalanobisDetector:
+) -> (
+    RobustDiagonalDetector
+    | ShrinkageMahalanobisDetector
+    | DirectionalRobustEnsembleDetector
+):
     checked = _validate_detector_artifact(artifact)
     return detector_from_state(checked["detector_type"], checked["state"])
 
@@ -303,8 +315,8 @@ def require_matching_schema(
 
 
 __all__ = [
-    "detector_from_artifact",
     "contract_sha256",
+    "detector_from_artifact",
     "load_detector_artifact",
     "load_feature_artifact",
     "require_matching_schema",

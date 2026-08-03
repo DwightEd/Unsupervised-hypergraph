@@ -5,12 +5,13 @@ the persisted attention hypergraph tensors through a strict whitelist and
 never exposes annotation or provenance fields to a detector.
 """
 
-from .features import FeatureVector, ResponseFeatureExtractor
 from .detectors import (
+    DirectionalRobustEnsembleDetector,
     QuantileCalibrator,
     RobustDiagonalDetector,
     ShrinkageMahalanobisDetector,
 )
+from .features import FeatureVector, ResponseFeatureExtractor
 from .schemas import FeatureSchema, get_feature_schema
 from .splits import materialize_reference_splits
 from .views import AttentionCacheView, AttentionLayout, HypergraphView
@@ -18,6 +19,7 @@ from .views import AttentionCacheView, AttentionLayout, HypergraphView
 __all__ = [
     "AttentionCacheView",
     "AttentionLayout",
+    "DirectionalRobustEnsembleDetector",
     "FeatureSchema",
     "FeatureVector",
     "HypergraphView",

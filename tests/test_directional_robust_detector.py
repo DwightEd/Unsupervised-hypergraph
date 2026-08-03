@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 
 import pytest
 import torch
 
+from unsupervised_feature_learning.artifacts import (
+    load_detector_artifact,
+    save_feature_artifact,
+)
+from unsupervised_feature_learning.cli import main
 from unsupervised_feature_learning.detectors import (
     DirectionalRobustEnsembleDetector,
     detector_from_state,
@@ -127,3 +134,69 @@ def test_ragtruth_recipe_is_cache_bound_group_balanced_and_excludes_counts() -> 
             graph_schema,
             recipe_id=RAGTRUTH_ATTENTION_PATTERN_V1,
         )
+
+
+def test_cli_fits_and_scores_directional_recipe_with_components(tmp_path) -> None:
+    schema = get_feature_schema("cache_enriched_v1", tau=0.01)
+    base = torch.linspace(0.1, 1.0, schema.dimension)
+    values = torch.stack([base + 0.01 * index for index in range(5)])
+    features = tmp_path / "features.pt"
+    detector_path = tmp_path / "detector.pt"
+    scores_path = tmp_path / "scores.jsonl"
+    save_feature_artifact(
+        features,
+        values=values,
+        schema=schema,
+        config={"kind": "cache", "tau": 0.01},
+        extraction_contract={"mode": "legacy-explicit", "kind": "cache"},
+        index_sha256=hashlib.sha256(b"index").hexdigest(),
+        ordered_sample_sha256=hashlib.sha256(b"samples").hexdigest(),
+    )
+
+    assert (
+        main(
+            [
+                "fit",
+                "--features",
+                str(features),
+                "--detector",
+                "directional-robust-ensemble",
+                "--directional-recipe",
+                RAGTRUTH_ATTENTION_PATTERN_V1,
+                "--reference-assumption",
+                "mostly-normal",
+                "--output",
+                str(detector_path),
+            ]
+        )
+        == 0
+    )
+    artifact = load_detector_artifact(detector_path)
+    assert artifact["detector_type"] == "directional-robust-ensemble"
+    assert artifact["state"]["recipe_id"] == RAGTRUTH_ATTENTION_PATTERN_V1
+
+    assert (
+        main(
+            [
+                "score",
+                "--detector",
+                str(detector_path),
+                "--features",
+                str(features),
+                "--output",
+                str(scores_path),
+            ]
+        )
+        == 0
+    )
+    rows = [
+        json.loads(line)
+        for line in scores_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows) == 5
+    assert set(rows[0]["anomaly_components"]) == {
+        "attention_dispersion",
+        "grounding_balance",
+        "concentration_locality",
+    }
+    assert all(row["anomaly_score"] >= 0.0 for row in rows)

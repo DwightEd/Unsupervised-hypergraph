@@ -7,9 +7,9 @@ import hashlib
 import json
 import math
 import os
+import uuid
 from pathlib import Path
 from typing import Any
-import uuid
 
 import torch
 
@@ -22,14 +22,16 @@ from .artifacts import (
     save_feature_artifact,
 )
 from .detectors import (
+    DirectionalRobustEnsembleDetector,
     QuantileCalibrator,
     RobustDiagonalDetector,
     ShrinkageMahalanobisDetector,
 )
 from .features import ResponseFeatureExtractor
+from .recipes import RAGTRUTH_ATTENTION_PATTERN_V1, build_directional_detector
+from .schemas import get_feature_schema
 from .splits import materialize_reference_splits
 from .views import AttentionCacheView, HypergraphView
-
 
 _GRAPH_FILE_CONTRACT_FIELDS = (
     "builder_schema",
@@ -707,9 +709,19 @@ def _fit(args: argparse.Namespace) -> int:
     artifact = load_feature_artifact(args.features)
     if args.detector == "robust-diagonal":
         detector = RobustDiagonalDetector(eps=args.eps)
-    else:
+    elif args.detector == "shrinkage-mahalanobis":
         detector = ShrinkageMahalanobisDetector(
             shrinkage=args.shrinkage,
+            eps=args.eps,
+        )
+    else:
+        schema = get_feature_schema(
+            artifact["schema_id"],
+            tau=artifact["config"].get("tau"),
+        )
+        detector = build_directional_detector(
+            schema,
+            recipe_id=args.directional_recipe,
             eps=args.eps,
         )
     detector.fit(artifact["values"])
@@ -752,6 +764,11 @@ def _score(args: argparse.Namespace) -> int:
     require_matching_schema(features, detector_artifact)
     detector = detector_from_artifact(detector_artifact)
     scores = detector.score_samples(features["values"])
+    component_scores = (
+        detector.score_components(features["values"])
+        if isinstance(detector, DirectionalRobustEnsembleDetector)
+        else None
+    )
     index_rows = (
         _read_index(
             Path(args.index),
@@ -763,9 +780,16 @@ def _score(args: argparse.Namespace) -> int:
     )
     calibration = detector_artifact["calibration"]
     rows = []
-    for row, score in zip(index_rows, scores.tolist(), strict=True):
+    for row_index, (row, score) in enumerate(
+        zip(index_rows, scores.tolist(), strict=True)
+    ):
         result = dict(row)
         result["anomaly_score"] = float(score)
+        if component_scores is not None:
+            result["anomaly_components"] = {
+                name: float(values[row_index])
+                for name, values in component_scores.items()
+            }
         if calibration is not None:
             result["is_anomaly"] = bool(score > calibration["threshold"])
         rows.append(result)
@@ -1038,7 +1062,16 @@ def build_parser() -> argparse.ArgumentParser:
     fit.add_argument(
         "--detector",
         required=True,
-        choices=("robust-diagonal", "shrinkage-mahalanobis"),
+        choices=(
+            "robust-diagonal",
+            "shrinkage-mahalanobis",
+            "directional-robust-ensemble",
+        ),
+    )
+    fit.add_argument(
+        "--directional-recipe",
+        choices=(RAGTRUTH_ATTENTION_PATTERN_V1,),
+        default=RAGTRUTH_ATTENTION_PATTERN_V1,
     )
     fit.add_argument("--shrinkage", type=float, default=0.1)
     fit.add_argument("--eps", type=float, default=1e-5)
