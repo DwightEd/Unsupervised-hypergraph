@@ -1,5 +1,7 @@
 # Unsupervised HyperCHARM Hallucination Detection
 
+Before attributing gains to higher-order structure, run the ordinary attributed-graph control in [`ATTRIBUTE_GRAPH_PILOT.md`](ATTRIBUTE_GRAPH_PILOT.md). It compares the same six prior-driven node attributes with and without pairwise response-graph propagation; only a later gain beyond this control can support a hypergraph-specific claim.
+
 The direct weighted-hypergraph SSL experiment that does not assume a rare
 hallucination class is documented in
 [`hypergraph_ssl/README.md`](hypergraph_ssl/README.md).
