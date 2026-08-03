@@ -1,5 +1,6 @@
 import copy
 
+import pytest
 import torch
 
 from hypergraph_ssl.batch import collate_graphs
@@ -48,7 +49,9 @@ def test_collate_offsets_disjoint_graphs_and_preserves_response_boundaries():
         [4, 5, 6, 5, 6, 7],
         [2, 2, 2, 3, 3, 3],
     ]
-    assert batch.token_self_reliance.tolist() == [0.0, 0.625, 0.2, 0.4, 0.6]
+    assert batch.token_self_reliance.tolist() == pytest.approx(
+        [0.0, 0.625, 0.2, 0.4, 0.6]
+    )
 
 
 def test_encoder_outputs_graph_and_response_token_embeddings():

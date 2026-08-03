@@ -85,6 +85,7 @@ def test_prepare_partial_cache_separates_labels_and_source_groups(tmp_path):
     for index in range(15):
         _write_cache(cache_dir, index, source_id=f"source-{index // 3}")
 
+    progress = []
     report = prepare_partial_cache(
         cache_dir,
         output_dir,
@@ -92,9 +93,11 @@ def test_prepare_partial_cache_separates_labels_and_source_groups(tmp_path):
         validation_fraction=0.2,
         test_fraction=0.2,
         seed=17,
+        on_sample=lambda current, total: progress.append((current, total)),
     )
 
     assert report["sample_counts"] == {"train": 9, "validation": 3, "test": 3}
+    assert progress[-1] == (15, 15)
     index_rows = [
         json.loads(line)
         for line in (output_dir / "index.jsonl").read_text().splitlines()

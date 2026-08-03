@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,6 +82,17 @@ class PreparedGraphStore:
         graph = _validated_graph(graph)
         if graph["response_id"] != row.response_id:
             raise ValueError("prepared graph response_id disagrees with index")
+        expected_layout = (
+            int(self.manifest["num_layers"]),
+            int(self.manifest["num_heads"]),
+        )
+        actual_layout = (int(graph["num_layers"]), int(graph["num_heads"]))
+        if actual_layout != expected_layout:
+            raise ValueError("prepared graph layout disagrees with manifest")
+        if graph["node_attention"].size(1) != math.prod(expected_layout):
+            raise ValueError("prepared graph node dimension disagrees with manifest")
+        if float(graph["tau"]) != float(self.manifest["tau"]):
+            raise ValueError("prepared graph tau disagrees with manifest")
         if graph["incidence_weight"].numel() != row.incidences:
             raise ValueError("prepared graph incidence count disagrees with index")
         return graph

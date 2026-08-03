@@ -7,6 +7,7 @@ import json
 import math
 import os
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -232,6 +233,7 @@ def prepare_partial_cache(
     test_fraction: float = 0.2,
     seed: int = 20260803,
     max_samples: int | None = None,
+    on_sample: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Materialize a label-free graph store from an incomplete cache snapshot."""
 
@@ -260,7 +262,7 @@ def prepare_partial_cache(
     try:
         # Stream one cache at a time. Attention payloads are large enough that
         # retaining the full snapshot in a Python list can exhaust host RAM.
-        for input_path in paths:
+        for sample_index, input_path in enumerate(paths, start=1):
             cache = torch.load(input_path, map_location="cpu", weights_only=True)
             if not isinstance(cache, dict):
                 raise ValueError(f"cache is not a tensor dictionary: {input_path}")
@@ -285,6 +287,8 @@ def prepare_partial_cache(
             label_rows.append(labels)
             layouts.add((int(graph["num_layers"]), int(graph["num_heads"])))
             del cache, graph
+            if on_sample is not None:
+                on_sample(sample_index, len(paths))
         roles = _source_partitions(
             source_ids,
             validation_fraction=validation_fraction,

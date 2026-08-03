@@ -1,11 +1,12 @@
 import json
 from pathlib import Path
 
+import pytest
 import torch
 
 from hypergraph_ssl.model import WeightedHypergraphEncoder
 from hypergraph_ssl.store import PreparedGraphStore
-from hypergraph_ssl.training import TrainingConfig, fit_encoder
+from hypergraph_ssl.training import TrainingConfig, fit_encoder, seed_everything
 
 
 def _graph(index: int, incidences: int = 6) -> dict:
@@ -106,6 +107,18 @@ def test_store_batches_by_graph_count_and_incidence_budget(tmp_path):
     ]
 
 
+def test_store_rejects_graph_layout_that_disagrees_with_manifest(tmp_path):
+    store = _prepared_store(tmp_path)
+    row = store.rows("train")[0]
+    graph_path = tmp_path / row.graph_path
+    graph = torch.load(graph_path, weights_only=True)
+    graph["num_heads"] = 1
+    torch.save(graph, graph_path)
+
+    with pytest.raises(ValueError, match="layout disagrees"):
+        store.load(row)
+
+
 def test_fit_encoder_runs_label_free_epoch_and_restores_best_state(tmp_path):
     torch.manual_seed(5)
     store = _prepared_store(tmp_path)
@@ -147,4 +160,32 @@ def test_fit_encoder_runs_label_free_epoch_and_restores_best_state(tmp_path):
     assert any(
         not torch.equal(before[name], value)
         for name, value in model.state_dict().items()
+    )
+
+
+def test_seed_is_applied_before_model_initialization():
+    seed_everything(19, torch.device("cpu"))
+    first = WeightedHypergraphEncoder(
+        node_input_dim=2,
+        attention_layers=1,
+        attention_heads=2,
+        hidden_dim=8,
+        embedding_dim=4,
+        message_passing_steps=1,
+        dropout=0.0,
+    )
+    seed_everything(19, torch.device("cpu"))
+    second = WeightedHypergraphEncoder(
+        node_input_dim=2,
+        attention_layers=1,
+        attention_heads=2,
+        hidden_dim=8,
+        embedding_dim=4,
+        message_passing_steps=1,
+        dropout=0.0,
+    )
+
+    assert all(
+        torch.equal(first.state_dict()[name], second.state_dict()[name])
+        for name in first.state_dict()
     )

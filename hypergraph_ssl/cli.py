@@ -17,7 +17,7 @@ from .evaluation import evaluate_predictions
 from .model import WeightedHypergraphEncoder
 from .pipeline import fit_mixture_bundle, score_embedding_set
 from .store import PreparedGraphStore
-from .training import TrainingConfig, fit_encoder
+from .training import TrainingConfig, fit_encoder, seed_everything
 
 
 def _select_device(requested: str) -> torch.device:
@@ -59,6 +59,15 @@ def _require_checkpoint_contract(
 
 
 def _prepare(args: argparse.Namespace) -> None:
+    def print_progress(current: int, total: int) -> None:
+        if current == 1 or current == total or current % 25 == 0:
+            print(
+                json.dumps(
+                    {"event": "prepare_progress", "current": current, "total": total}
+                ),
+                flush=True,
+            )
+
     report = prepare_partial_cache(
         args.input_dir,
         args.output_dir,
@@ -67,6 +76,7 @@ def _prepare(args: argparse.Namespace) -> None:
         test_fraction=args.test_fraction,
         seed=args.seed,
         max_samples=args.max_samples,
+        on_sample=print_progress,
     )
     print(json.dumps(report, sort_keys=True), flush=True)
 
@@ -74,6 +84,7 @@ def _prepare(args: argparse.Namespace) -> None:
 def _train(args: argparse.Namespace) -> None:
     device = _select_device(args.device)
     store = PreparedGraphStore(args.prepared_dir)
+    seed_everything(args.seed, device)
     layers = int(store.manifest["num_layers"])
     heads = int(store.manifest["num_heads"])
     model = WeightedHypergraphEncoder(

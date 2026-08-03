@@ -52,6 +52,14 @@ class TrainingResult:
     best_validation_loss: float
 
 
+def seed_everything(seed: int, device: torch.device) -> None:
+    """Seed before model construction as well as before the training loop."""
+
+    torch.manual_seed(seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(seed)
+
+
 def _run_partition(
     model: WeightedHypergraphEncoder,
     store: PreparedGraphStore,
@@ -117,9 +125,7 @@ def fit_encoder(
 ) -> TrainingResult:
     """Fit without opening or accepting any evaluation-label artifact."""
 
-    torch.manual_seed(config.seed)
-    if device.type == "cuda":
-        torch.cuda.manual_seed_all(config.seed)
+    seed_everything(config.seed, device)
     model.to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -178,4 +184,4 @@ def fit_encoder(
     )
 
 
-__all__ = ["TrainingConfig", "TrainingResult", "fit_encoder"]
+__all__ = ["TrainingConfig", "TrainingResult", "fit_encoder", "seed_everything"]
