@@ -1,0 +1,220 @@
+"""Weighted token-hyperedge encoder without handcrafted graph statistics."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from .batch import HypergraphBatch
+
+
+@dataclass
+class EncodedHypergraphs:
+    node: torch.Tensor
+    hyperedge: torch.Tensor
+    response_token: torch.Tensor
+    graph: torch.Tensor
+
+
+class WeightedHypergraphLayer(nn.Module):
+    def __init__(self, hidden_dim: int, dropout: float) -> None:
+        super().__init__()
+        self.node_message = nn.Linear(hidden_dim, hidden_dim)
+        self.edge_update = nn.Sequential(
+            nn.Linear(hidden_dim * 3, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.edge_message = nn.Linear(hidden_dim, hidden_dim)
+        self.node_update = nn.Sequential(
+            nn.Linear(hidden_dim * 3, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.edge_norm = nn.LayerNorm(hidden_dim)
+        self.node_norm = nn.LayerNorm(hidden_dim)
+        self.dropout = nn.Dropout(dropout)
+
+    @staticmethod
+    def _weighted_aggregates(
+        messages: torch.Tensor,
+        destinations: torch.Tensor,
+        weights: torch.Tensor,
+        output_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        summed = messages.new_zeros((output_size, messages.size(1)))
+        mass = weights.new_zeros(output_size)
+        if destinations.numel():
+            summed.index_add_(0, destinations, messages * weights.unsqueeze(1))
+            mass.index_add_(0, destinations, weights)
+        mean = summed / mass.clamp_min(1e-6).unsqueeze(1)
+        return summed, mean
+
+    def forward(
+        self,
+        node: torch.Tensor,
+        edge: torch.Tensor,
+        incidence: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        node_ids, edge_ids = incidence
+        node_messages = self.node_message(node[node_ids])
+        edge_sum, edge_mean = self._weighted_aggregates(
+            node_messages,
+            edge_ids,
+            weights,
+            edge.size(0),
+        )
+        edge_delta = self.edge_update(torch.cat([edge, edge_sum, edge_mean], dim=1))
+        edge = self.edge_norm(edge + self.dropout(edge_delta))
+
+        edge_messages = self.edge_message(edge[edge_ids])
+        node_sum, node_mean = self._weighted_aggregates(
+            edge_messages,
+            node_ids,
+            weights,
+            node.size(0),
+        )
+        node_delta = self.node_update(torch.cat([node, node_sum, node_mean], dim=1))
+        node = self.node_norm(node + self.dropout(node_delta))
+        return node, edge
+
+
+def _graph_mean(values: torch.Tensor, graph_ids: torch.Tensor, count: int) -> torch.Tensor:
+    output = values.new_zeros((count, values.size(1)))
+    output.index_add_(0, graph_ids, values)
+    sizes = torch.bincount(graph_ids, minlength=count).clamp_min(1)
+    return output / sizes.to(values.dtype).unsqueeze(1)
+
+
+def _graph_max(values: torch.Tensor, graph_ids: torch.Tensor, count: int) -> torch.Tensor:
+    output = values.new_full((count, values.size(1)), -torch.inf)
+    indices = graph_ids.unsqueeze(1).expand_as(values)
+    output.scatter_reduce_(0, indices, values, reduce="amax", include_self=True)
+    return output
+
+
+class WeightedHypergraphEncoder(nn.Module):
+    def __init__(
+        self,
+        *,
+        node_input_dim: int,
+        attention_layers: int,
+        attention_heads: int,
+        hidden_dim: int = 128,
+        embedding_dim: int = 64,
+        message_passing_steps: int = 2,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        if min(node_input_dim, attention_layers, attention_heads, hidden_dim, embedding_dim) <= 0:
+            raise ValueError("model dimensions must be positive")
+        if message_passing_steps < 0:
+            raise ValueError("message_passing_steps must be non-negative")
+        if not 0.0 <= dropout < 1.0:
+            raise ValueError("dropout must lie in [0, 1)")
+        metadata_dim = max(4, hidden_dim // 8)
+        self.config = {
+            "node_input_dim": node_input_dim,
+            "attention_layers": attention_layers,
+            "attention_heads": attention_heads,
+            "hidden_dim": hidden_dim,
+            "embedding_dim": embedding_dim,
+            "message_passing_steps": message_passing_steps,
+            "dropout": dropout,
+        }
+        self.node_projection = nn.Sequential(
+            nn.Linear(node_input_dim + 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+        self.layer_embedding = nn.Embedding(attention_layers, metadata_dim)
+        self.head_embedding = nn.Embedding(attention_heads, metadata_dim)
+        self.edge_projection = nn.Sequential(
+            nn.Linear(metadata_dim * 2 + 1, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+        self.message_passing = nn.ModuleList(
+            [WeightedHypergraphLayer(hidden_dim, dropout) for _ in range(message_passing_steps)]
+        )
+        self.token_projection = nn.Linear(hidden_dim, embedding_dim)
+        self.graph_projection = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, embedding_dim),
+        )
+        self.incidence_decoder = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def encode(
+        self,
+        batch: HypergraphBatch,
+        *,
+        incidence_weight: torch.Tensor | None = None,
+    ) -> EncodedHypergraphs:
+        weights = batch.incidence_weight if incidence_weight is None else incidence_weight
+        if weights.shape != batch.incidence_weight.shape:
+            raise ValueError("replacement incidence weights have the wrong shape")
+        node_input = torch.cat(
+            [
+                batch.node_attention,
+                batch.node_position.unsqueeze(1),
+                batch.node_type.unsqueeze(1),
+            ],
+            dim=1,
+        )
+        node = self.node_projection(node_input)
+        edge_input = torch.cat(
+            [
+                self.layer_embedding(batch.edge_layer),
+                self.head_embedding(batch.edge_head),
+                batch.edge_position.unsqueeze(1),
+            ],
+            dim=1,
+        )
+        edge = self.edge_projection(edge_input)
+        for layer in self.message_passing:
+            node, edge = layer(node, edge, batch.incidence_index, weights)
+
+        response_node = node[batch.response_mask]
+        response_graph = batch.node_graph[batch.response_mask]
+        response_mean = _graph_mean(response_node, response_graph, batch.num_graphs)
+        response_max = _graph_max(response_node, response_graph, batch.num_graphs)
+        return EncodedHypergraphs(
+            node=node,
+            hyperedge=edge,
+            response_token=F.normalize(
+                self.token_projection(response_node),
+                dim=1,
+            ),
+            graph=F.normalize(
+                self.graph_projection(torch.cat([response_mean, response_max], dim=1)),
+                dim=1,
+            ),
+        )
+
+    def reconstruct_incidence(
+        self,
+        batch: HypergraphBatch,
+        encoded: EncodedHypergraphs,
+    ) -> torch.Tensor:
+        node_ids, edge_ids = batch.incidence_index
+        endpoints = torch.cat(
+            [encoded.node[node_ids], encoded.hyperedge[edge_ids]],
+            dim=1,
+        )
+        return torch.sigmoid(self.incidence_decoder(endpoints).flatten())
+
+
+__all__ = [
+    "EncodedHypergraphs",
+    "WeightedHypergraphEncoder",
+    "WeightedHypergraphLayer",
+]
