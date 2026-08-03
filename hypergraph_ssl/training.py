@@ -43,12 +43,15 @@ class TrainingConfig:
             raise ValueError("optimizer hyperparameters are invalid")
         if not 0 < self.mask_probability <= 1:
             raise ValueError("mask_probability must lie in (0, 1]")
-        if min(
-            self.consistency_weight,
-            self.variance_weight,
-            self.covariance_weight,
-            self.local_global_weight,
-        ) < 0:
+        if (
+            min(
+                self.consistency_weight,
+                self.variance_weight,
+                self.covariance_weight,
+                self.local_global_weight,
+            )
+            < 0
+        ):
             raise ValueError("self-supervised loss weights must be non-negative")
         if self.local_global_temperature <= 0:
             raise ValueError("local_global_temperature must be positive")

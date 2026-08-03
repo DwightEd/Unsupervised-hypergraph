@@ -22,9 +22,7 @@ def _graph(index: int) -> dict:
         "num_layers": 1,
         "num_heads": 2,
         "response_idx": 2,
-        "node_attention": torch.tensor(
-            [[0.1, 0.2], [0.2, 0.3], [0.3, 0.4], [0.4, 0.5]]
-        )
+        "node_attention": torch.tensor([[0.1, 0.2], [0.2, 0.3], [0.3, 0.4], [0.4, 0.5]])
         + offset,
         "incidence_index": torch.tensor(
             [[0, 1, 2, 1, 2, 3], [0, 0, 0, 1, 1, 1]],
@@ -153,3 +151,5 @@ def test_embedding_mixture_pipeline_outputs_response_and_token_scores(tmp_path):
     assert all(len(row["token_scores"]) == 2 for row in predictions)
     assert all(0 <= row["response_score"] <= 1 for row in predictions)
     assert abs(sum(mixture["response"]["weights"]) - 1.0) < 1e-12
+    assert mixture["response"]["orientation_margin"] >= 0
+    assert mixture["token"]["orientation_margin"] >= 0

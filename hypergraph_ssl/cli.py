@@ -17,6 +17,7 @@ from .evaluation import evaluate_predictions
 from .model import WeightedHypergraphEncoder
 from .pipeline import fit_mixture_bundle, score_embedding_set
 from .store import PreparedGraphStore
+from .summary import format_summary, summarize_experiment
 from .training import TrainingConfig, fit_encoder, seed_everything
 
 
@@ -237,6 +238,27 @@ def _evaluate(args: argparse.Namespace) -> None:
     print(json.dumps(report, sort_keys=True), flush=True)
 
 
+def _summarize(args: argparse.Namespace) -> None:
+    report = summarize_experiment(args.runs_dir)
+    content = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = args.output.with_suffix(args.output.suffix + ".tmp")
+    temporary.write_text(content, encoding="utf-8")
+    os.replace(temporary, args.output)
+    print(format_summary(report), flush=True)
+    print(
+        json.dumps(
+            {
+                "event": "summary_complete",
+                "completed_runs": report["completed_runs"],
+                "output": str(args.output.resolve()),
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m hypergraph_ssl",
@@ -244,7 +266,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    prepare = subparsers.add_parser("prepare", help="build a label-isolated graph store")
+    prepare = subparsers.add_parser(
+        "prepare", help="build a label-isolated graph store"
+    )
     prepare.add_argument("--input-dir", type=Path, required=True)
     prepare.add_argument("--output-dir", type=Path, required=True)
     prepare.add_argument("--tau", type=float, required=True)
@@ -298,7 +322,9 @@ def _parser() -> argparse.ArgumentParser:
     score.add_argument("--checkpoint", type=Path, required=True)
     score.add_argument("--mixture", type=Path, required=True)
     score.add_argument("--output", type=Path, required=True)
-    score.add_argument("--partition", choices=("train", "validation", "test"), default="test")
+    score.add_argument(
+        "--partition", choices=("train", "validation", "test"), default="test"
+    )
     score.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     score.add_argument("--batch-size", type=int, default=4)
     score.add_argument("--max-batch-incidences", type=int, default=250_000)
@@ -310,6 +336,13 @@ def _parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--evaluation-labels", type=Path, required=True)
     evaluate.add_argument("--output", type=Path, required=True)
     evaluate.set_defaults(func=_evaluate)
+
+    summarize = subparsers.add_parser(
+        "summarize", help="aggregate multi-seed and ablation evaluations"
+    )
+    summarize.add_argument("--runs-dir", type=Path, required=True)
+    summarize.add_argument("--output", type=Path, required=True)
+    summarize.set_defaults(func=_summarize)
     return parser
 
 

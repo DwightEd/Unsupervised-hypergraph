@@ -60,7 +60,7 @@ class WeightedHypergraphLayer(nn.Module):
                 chunk_destinations = destinations[start:stop]
                 chunk_weights = weights[start:stop]
                 chunk_messages = source[source_ids[start:stop]]
-                summed = summed.index_add(
+                summed.index_add_(
                     0,
                     chunk_destinations,
                     chunk_messages * chunk_weights.unsqueeze(1),
@@ -103,14 +103,18 @@ class WeightedHypergraphLayer(nn.Module):
         return node, edge
 
 
-def _graph_mean(values: torch.Tensor, graph_ids: torch.Tensor, count: int) -> torch.Tensor:
+def _graph_mean(
+    values: torch.Tensor, graph_ids: torch.Tensor, count: int
+) -> torch.Tensor:
     output = values.new_zeros((count, values.size(1)))
     output.index_add_(0, graph_ids, values)
     sizes = torch.bincount(graph_ids, minlength=count).clamp_min(1)
     return output / sizes.to(values.dtype).unsqueeze(1)
 
 
-def _graph_max(values: torch.Tensor, graph_ids: torch.Tensor, count: int) -> torch.Tensor:
+def _graph_max(
+    values: torch.Tensor, graph_ids: torch.Tensor, count: int
+) -> torch.Tensor:
     output = values.new_full((count, values.size(1)), -torch.inf)
     indices = graph_ids.unsqueeze(1).expand_as(values)
     output.scatter_reduce_(0, indices, values, reduce="amax", include_self=True)
@@ -131,7 +135,16 @@ class WeightedHypergraphEncoder(nn.Module):
         aggregation_chunk_size: int = 250_000,
     ) -> None:
         super().__init__()
-        if min(node_input_dim, attention_layers, attention_heads, hidden_dim, embedding_dim) <= 0:
+        if (
+            min(
+                node_input_dim,
+                attention_layers,
+                attention_heads,
+                hidden_dim,
+                embedding_dim,
+            )
+            <= 0
+        ):
             raise ValueError("model dimensions must be positive")
         if message_passing_steps < 0:
             raise ValueError("message_passing_steps must be non-negative")
@@ -199,7 +212,9 @@ class WeightedHypergraphEncoder(nn.Module):
         *,
         incidence_weight: torch.Tensor | None = None,
     ) -> EncodedHypergraphs:
-        weights = batch.incidence_weight if incidence_weight is None else incidence_weight
+        weights = (
+            batch.incidence_weight if incidence_weight is None else incidence_weight
+        )
         if weights.shape != batch.incidence_weight.shape:
             raise ValueError("replacement incidence weights have the wrong shape")
         node_input = torch.cat(

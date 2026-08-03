@@ -23,14 +23,10 @@ def _graph(index: int, incidences: int = 6) -> dict:
         "num_layers": 1,
         "num_heads": 2,
         "response_idx": 2,
-        "node_attention": torch.tensor(
-            [[0.1, 0.2], [0.2, 0.3], [0.3, 0.4], [0.4, 0.5]]
-        )
+        "node_attention": torch.tensor([[0.1, 0.2], [0.2, 0.3], [0.3, 0.4], [0.4, 0.5]])
         + index * 0.01,
         "incidence_index": base_incidence[:, :incidences],
-        "incidence_weight": torch.tensor([0.2, 0.1, 0.3, 0.15, 0.25, 0.4])[
-            :incidences
-        ],
+        "incidence_weight": torch.tensor([0.2, 0.1, 0.3, 0.15, 0.25, 0.4])[:incidences],
         "edge_layer": torch.tensor([0, 0]),
         "edge_head": torch.tensor([0, 1]),
         "edge_center": torch.tensor([2, 3]),
@@ -131,7 +127,9 @@ def test_fit_encoder_runs_label_free_epoch_and_restores_best_state(tmp_path):
         message_passing_steps=1,
         dropout=0.0,
     )
-    before = {name: value.detach().clone() for name, value in model.state_dict().items()}
+    before = {
+        name: value.detach().clone() for name, value in model.state_dict().items()
+    }
     observed_epochs = []
 
     result = fit_encoder(

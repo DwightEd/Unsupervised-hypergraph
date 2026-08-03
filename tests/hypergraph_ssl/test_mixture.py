@@ -71,3 +71,22 @@ def test_evaluation_keeps_response_and_token_metrics_separate():
     assert report["token"]["auroc"] == 1.0
     assert report["token"]["positive_count"] == 2
     assert report["response"]["positive_count"] == 1
+    assert report["response"]["orientation_free_auroc"] == 1.0
+    assert report["response"]["average_precision_random_baseline"] == 0.5
+
+
+def test_evaluation_reports_label_permutation_invariant_ranking_quality():
+    predictions = [
+        {"response_id": "r0", "response_score": 0.9, "token_scores": [0.9]},
+        {"response_id": "r1", "response_score": 0.1, "token_scores": [0.1]},
+    ]
+    labels = [
+        {"response_id": "r0", "response_label": 0, "response_token_labels": [0]},
+        {"response_id": "r1", "response_label": 1, "response_token_labels": [1]},
+    ]
+
+    report = evaluate_predictions(predictions, labels)
+
+    assert report["response"]["auroc"] == 0.0
+    assert report["response"]["orientation_free_auroc"] == 1.0
+    assert report["token"]["orientation_free_auroc"] == 1.0

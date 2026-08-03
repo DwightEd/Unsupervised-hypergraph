@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 from sklearn.mixture import GaussianMixture
@@ -41,10 +42,11 @@ class OrientedDiagonalGMM:
             "covariances": self.covariances.tolist(),
             "component_anchor": self.component_anchor.tolist(),
             "hallucination_component": self.hallucination_component,
+            "orientation_margin": float(abs(np.diff(self.component_anchor)[0])),
         }
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> "OrientedDiagonalGMM":
+    def from_dict(cls, value: dict[str, Any]) -> OrientedDiagonalGMM:
         return cls(
             weights=np.asarray(value["weights"], dtype=np.float64),
             means=np.asarray(value["means"], dtype=np.float64),

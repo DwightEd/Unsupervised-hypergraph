@@ -14,7 +14,14 @@ def test_module_cli_exposes_label_separated_pipeline_commands():
     )
 
     assert completed.returncode == 0, completed.stderr
-    for command in ("prepare", "train", "fit-mixture", "score", "evaluate"):
+    for command in (
+        "prepare",
+        "train",
+        "fit-mixture",
+        "score",
+        "evaluate",
+        "summarize",
+    ):
         assert command in completed.stdout
 
 

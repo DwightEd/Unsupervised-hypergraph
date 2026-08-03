@@ -44,7 +44,16 @@ def test_collate_offsets_disjoint_graphs_and_preserves_response_boundaries():
     assert batch.response_ids == ("r0", "r1")
     assert batch.node_ptr.tolist() == [0, 4, 8]
     assert batch.edge_ptr.tolist() == [0, 2, 4]
-    assert batch.response_mask.tolist() == [False, False, True, True, False, True, True, True]
+    assert batch.response_mask.tolist() == [
+        False,
+        False,
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+    ]
     assert batch.incidence_index[:, 6:].tolist() == [
         [4, 5, 6, 5, 6, 7],
         [2, 2, 2, 3, 3, 3],

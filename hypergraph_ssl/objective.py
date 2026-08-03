@@ -72,7 +72,9 @@ def _with_reference(
 ) -> torch.Tensor:
     if reference_embeddings is None or reference_embeddings.numel() == 0:
         return embeddings
-    if reference_embeddings.ndim != 2 or reference_embeddings.size(1) != embeddings.size(1):
+    if reference_embeddings.ndim != 2 or reference_embeddings.size(
+        1
+    ) != embeddings.size(1):
         raise ValueError("reference embeddings do not align with graph embeddings")
     return torch.cat([embeddings, reference_embeddings.detach()], dim=0)
 
@@ -107,12 +109,15 @@ def self_supervised_loss(
     reference_embeddings: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
 ) -> SelfSupervisedLoss:
-    if min(
-        consistency_weight,
-        variance_weight,
-        covariance_weight,
-        local_global_weight,
-    ) < 0:
+    if (
+        min(
+            consistency_weight,
+            variance_weight,
+            covariance_weight,
+            local_global_weight,
+        )
+        < 0
+    ):
         raise ValueError("loss weights must be non-negative")
     if local_global_temperature <= 0:
         raise ValueError("local_global_temperature must be positive")

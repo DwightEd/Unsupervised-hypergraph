@@ -29,13 +29,33 @@ def _binary_metrics(labels: list[int], scores: list[float]) -> dict[str, Any]:
         zero_division=0,
     )
     both_classes = np.unique(y_true).size == 2
+    auroc = float(roc_auc_score(y_true, y_score)) if both_classes else None
+    average_precision = (
+        float(average_precision_score(y_true, y_score)) if both_classes else None
+    )
+    flipped_average_precision = (
+        float(average_precision_score(y_true, 1.0 - y_score)) if both_classes else None
+    )
+    random_baseline = float(y_true.mean())
     return {
         "samples": int(y_true.size),
         "positive_count": int(y_true.sum()),
         "positive_fraction": float(y_true.mean()),
-        "auroc": float(roc_auc_score(y_true, y_score)) if both_classes else None,
-        "average_precision": (
-            float(average_precision_score(y_true, y_score)) if both_classes else None
+        "auroc": auroc,
+        "orientation_free_auroc": (
+            max(auroc, 1.0 - auroc) if auroc is not None else None
+        ),
+        "average_precision": average_precision,
+        "orientation_free_average_precision": (
+            max(average_precision, flipped_average_precision)
+            if average_precision is not None and flipped_average_precision is not None
+            else None
+        ),
+        "average_precision_random_baseline": random_baseline,
+        "average_precision_lift": (
+            average_precision - random_baseline
+            if average_precision is not None
+            else None
         ),
         "precision_at_0_5": float(precision),
         "recall_at_0_5": float(recall),
