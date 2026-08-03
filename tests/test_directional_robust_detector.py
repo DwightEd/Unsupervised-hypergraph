@@ -200,3 +200,122 @@ def test_cli_fits_and_scores_directional_recipe_with_components(tmp_path) -> Non
         "concentration_locality",
     }
     assert all(row["anomaly_score"] >= 0.0 for row in rows)
+
+
+def test_compare_scores_is_posthoc_and_reports_component_auc_and_ap(tmp_path) -> None:
+    raw_dir = tmp_path / "held-out"
+    raw_dir.mkdir()
+    score_rows = []
+    index_rows = []
+    ordered_samples = []
+    labels_and_scores = ((0, 0.1), (0, 0.2), (1, 0.8), (1, 0.9))
+    for index, (label, score) in enumerate(labels_and_scores):
+        path = raw_dir / f"sample_{index}.pt"
+        torch.save(
+            {
+                "response_label": label,
+                "source_id": f"source-{index}",
+                "response_id": f"response-{index}",
+            },
+            path,
+        )
+        score_rows.append(
+            {
+                "row": index,
+                "relative_path": path.name,
+                "anomaly_score": score,
+                "anomaly_components": {
+                    "grounding_balance": score,
+                    "attention_dispersion": 1.0 - score,
+                },
+            }
+        )
+        index_rows.append({"row": index, "relative_path": path.name})
+        ordered_samples.append(
+            {
+                "relative_path": path.name,
+                "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+        )
+    index_payload = "".join(
+        json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n"
+        for row in index_rows
+    ).encode("utf-8")
+    index_path = tmp_path / "features.index.jsonl"
+    index_path.write_bytes(index_payload)
+    schema = get_feature_schema("graph_depth6_v1")
+    features_path = tmp_path / "features.pt"
+    ordered_sample_digest = hashlib.sha256(
+        json.dumps(
+            ordered_samples,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    save_feature_artifact(
+        features_path,
+        values=torch.zeros((4, schema.dimension)),
+        schema=schema,
+        config={"kind": "graph"},
+        extraction_contract={"mode": "legacy-explicit", "kind": "graph"},
+        index_sha256=hashlib.sha256(index_payload).hexdigest(),
+        ordered_sample_sha256=ordered_sample_digest,
+    )
+    scores_path = tmp_path / "scores.jsonl"
+    scores_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in score_rows),
+        encoding="utf-8",
+    )
+    output = tmp_path / "score-comparison.json"
+
+    assert (
+        main(
+            [
+                "compare-scores",
+                "--scores",
+                str(scores_path),
+                "--features",
+                str(features_path),
+                "--index",
+                str(index_path),
+                "--input-dir",
+                str(raw_dir),
+                "--label-semantics",
+                "hallucination",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["label_use"] == "evaluation_only"
+    assert report["overall"]["auroc"] == pytest.approx(1.0)
+    assert report["overall"]["average_precision"] == pytest.approx(1.0)
+    assert report["components"]["grounding_balance"]["auroc"] == pytest.approx(
+        1.0
+    )
+    assert report["components"]["attention_dispersion"]["auroc"] == pytest.approx(
+        0.0
+    )
+
+    torch.save({"response_label": 0}, raw_dir / "sample_0.pt")
+    with pytest.raises(ValueError, match="content does not match"):
+        main(
+            [
+                "compare-scores",
+                "--scores",
+                str(scores_path),
+                "--features",
+                str(features_path),
+                "--index",
+                str(index_path),
+                "--input-dir",
+                str(raw_dir),
+                "--label-semantics",
+                "hallucination",
+                "--output",
+                str(output),
+            ]
+        )

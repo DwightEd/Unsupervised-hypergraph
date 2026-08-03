@@ -598,6 +598,32 @@ def _binary_auc(values: torch.Tensor, labels: torch.Tensor) -> float:
     return float(auc)
 
 
+def _average_precision(values: torch.Tensor, labels: torch.Tensor) -> float:
+    """Average precision with tied scores evaluated at distinct thresholds."""
+
+    order = torch.argsort(values, descending=True, stable=True)
+    sorted_values = values[order]
+    sorted_labels = labels[order].to(torch.float64)
+    true_positives = sorted_labels.cumsum(dim=0)
+    positions = torch.arange(1, values.numel() + 1, dtype=torch.float64)
+    threshold_ends = torch.ones(values.numel(), dtype=torch.bool)
+    if values.numel() > 1:
+        threshold_ends[:-1] = sorted_values[:-1] != sorted_values[1:]
+    precision = true_positives[threshold_ends] / positions[threshold_ends]
+    recall = true_positives[threshold_ends] / labels.sum()
+    previous_recall = torch.cat(
+        [torch.zeros(1, dtype=torch.float64), recall[:-1]]
+    )
+    return float(((recall - previous_recall) * precision).sum())
+
+
+def _score_metrics(values: torch.Tensor, labels: torch.Tensor) -> dict[str, float]:
+    return {
+        "auroc": _binary_auc(values, labels),
+        "average_precision": _average_precision(values, labels),
+    }
+
+
 def _evaluation_response_label(raw: dict[str, Any], raw_path: Path) -> bool:
     if "response_label" in raw:
         label = _json_value(raw["response_label"])
@@ -700,6 +726,116 @@ def _compare(args: argparse.Namespace) -> int:
         "schema_sha256": artifact["schema_sha256"],
         "features": comparisons,
         "ranked_feature_names": [row["name"] for row in ranking],
+    }
+    _write_json(Path(args.output), report)
+    return 0
+
+
+def _compare_scores(args: argparse.Namespace) -> int:
+    """Join labels only after schema-bound score generation has completed."""
+
+    features = load_feature_artifact(args.features)
+    index_rows = _read_index(
+        Path(args.index),
+        features["values"].size(0),
+        expected_sha256=features["index_sha256"],
+    )
+    try:
+        score_rows = [
+            json.loads(line)
+            for line in Path(args.scores).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("invalid score JSONL") from error
+    if len(score_rows) != len(index_rows) or not all(
+        isinstance(row, dict) for row in score_rows
+    ):
+        raise ValueError("score rows do not match the feature index")
+
+    input_dir = Path(args.input_dir).resolve()
+    labels = []
+    scores = []
+    components: dict[str, list[float]] | None = None
+    component_mode: bool | None = None
+    ordered_samples = []
+    for row_index, (score_row, index_row) in enumerate(
+        zip(score_rows, index_rows, strict=True)
+    ):
+        if score_row.get("row") != row_index or score_row.get(
+            "relative_path"
+        ) != index_row.get("relative_path"):
+            raise ValueError("score row order differs from the feature index")
+        try:
+            score = float(score_row["anomaly_score"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("score row has no numeric anomaly_score") from error
+        if not math.isfinite(score):
+            raise ValueError("anomaly scores must be finite")
+        raw_path = (input_dir / index_row["relative_path"]).resolve()
+        if not raw_path.is_relative_to(input_dir):
+            raise ValueError("score path escapes the declared input directory")
+        raw = _safe_graph_load(raw_path)
+        labels.append(_evaluation_response_label(raw, raw_path))
+        scores.append(score)
+        ordered_samples.append(
+            {
+                "relative_path": index_row["relative_path"],
+                "file_sha256": _sha256_file(raw_path),
+            }
+        )
+
+        raw_components = score_row.get("anomaly_components")
+        has_components = raw_components is not None
+        if component_mode is None:
+            component_mode = has_components
+        elif component_mode != has_components:
+            raise ValueError("score rows have inconsistent component fields")
+        if raw_components is None:
+            continue
+        if not isinstance(raw_components, dict) or not raw_components:
+            raise ValueError("anomaly_components must be a non-empty dictionary")
+        if components is None:
+            components = {str(name): [] for name in raw_components}
+        if set(raw_components) != set(components):
+            raise ValueError("score rows have inconsistent component names")
+        for name, values in components.items():
+            try:
+                value = float(raw_components[name])
+            except (TypeError, ValueError) as error:
+                raise ValueError("component scores must be numeric") from error
+            if not math.isfinite(value):
+                raise ValueError("component scores must be finite")
+            values.append(value)
+
+    if _sha256_json(ordered_samples) != features["ordered_sample_sha256"]:
+        raise ValueError("raw sample content does not match the feature artifact")
+    label_tensor = torch.tensor(labels, dtype=torch.bool)
+    positive_count = int(label_tensor.sum())
+    negative_count = label_tensor.numel() - positive_count
+    if positive_count == 0 or negative_count == 0:
+        raise ValueError("post-hoc score comparison requires both label classes")
+    score_tensor = torch.tensor(scores, dtype=torch.float64)
+    component_metrics = {
+        name: _score_metrics(torch.tensor(values, dtype=torch.float64), label_tensor)
+        for name, values in (components or {}).items()
+    }
+    report = {
+        "artifact_type": "posthoc_score_comparison_v1",
+        "label_use": "evaluation_only",
+        "declared_label_semantics": args.label_semantics,
+        "label_zero_semantics": "correct/non-hallucinated",
+        "label_one_semantics": (
+            "hallucinated"
+            if args.label_semantics == "hallucination"
+            else "model-response-incorrect"
+        ),
+        "negative_count": negative_count,
+        "positive_count": positive_count,
+        "overall": _score_metrics(score_tensor, label_tensor),
+        "components": component_metrics,
+        "feature_schema_id": features["schema_id"],
+        "feature_schema_sha256": features["schema_sha256"],
     }
     _write_json(Path(args.output), report)
     return 0
@@ -1071,6 +1207,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compare.add_argument("--output", required=True)
     compare.set_defaults(handler=_compare)
+
+    compare_scores = subparsers.add_parser(
+        "compare-scores",
+        help="post-hoc score/label evaluation; never called by fit or score",
+    )
+    compare_scores.add_argument("--scores", required=True)
+    compare_scores.add_argument("--features", required=True)
+    compare_scores.add_argument("--index", required=True)
+    compare_scores.add_argument("--input-dir", required=True)
+    compare_scores.add_argument(
+        "--label-semantics",
+        required=True,
+        choices=("hallucination", "model-response-incorrect"),
+    )
+    compare_scores.add_argument("--output", required=True)
+    compare_scores.set_defaults(handler=_compare_scores)
 
     fit = subparsers.add_parser("fit", help="fit a one-class reference model")
     fit.add_argument("--features", required=True)
