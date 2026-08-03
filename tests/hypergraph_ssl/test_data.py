@@ -78,6 +78,17 @@ def test_build_label_free_graph_rejects_tau_below_cache_floor():
         build_label_free_graph(_cache(), tau=0.005)
 
 
+def test_prepared_node_attention_preserves_compact_cache_dtype():
+    cache = _cache()
+    cache["attention_diagonal"] = cache["attention_diagonal"].to(torch.float16)
+    cache["response_values"] = cache["response_values"].to(torch.float16)
+    cache["cache_dtype"] = "torch.float16"
+
+    graph, _ = build_label_free_graph(cache, tau=0.01)
+
+    assert graph["node_attention"].dtype == torch.float16
+
+
 def test_prepare_partial_cache_separates_labels_and_source_groups(tmp_path):
     cache_dir = tmp_path / "cache"
     output_dir = tmp_path / "prepared"

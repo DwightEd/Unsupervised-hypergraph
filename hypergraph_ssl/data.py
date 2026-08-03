@@ -141,7 +141,11 @@ def build_label_free_graph(
         "num_layers": view.layout.layers,
         "num_heads": view.layout.heads,
         "response_idx": view.response_idx,
-        "node_attention": view.diagonal.permute(2, 0, 1).reshape(
+        "node_attention": torch.as_tensor(cache["attention_diagonal"])
+        .detach()
+        .cpu()
+        .permute(2, 0, 1)
+        .reshape(
             view.total_tokens,
             view.layout.flattened_heads,
         ),
