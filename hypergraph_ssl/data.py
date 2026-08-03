@@ -249,27 +249,8 @@ def prepare_partial_cache(
     if not paths:
         raise ValueError("input directory contains no attention_*.pt files")
 
-    loaded: list[tuple[Path, dict[str, Any]]] = []
     source_ids: set[str] = set()
     response_ids: set[str] = set()
-    for path in paths:
-        cache = torch.load(path, map_location="cpu", weights_only=True)
-        if not isinstance(cache, dict):
-            raise ValueError(f"cache is not a tensor dictionary: {path}")
-        source_id = _scalar_text(cache, "source_id")
-        response_id = _scalar_text(cache, "response_id")
-        if response_id in response_ids:
-            raise ValueError(f"duplicate response_id: {response_id}")
-        source_ids.add(source_id)
-        response_ids.add(response_id)
-        loaded.append((path, cache))
-    roles = _source_partitions(
-        source_ids,
-        validation_fraction=validation_fraction,
-        test_fraction=test_fraction,
-        seed=seed,
-    )
-
     graph_dir = destination / "graphs"
     index_rows: list[dict[str, Any]] = []
     label_rows: list[dict[str, Any]] = []
@@ -277,17 +258,24 @@ def prepare_partial_cache(
     destination.mkdir(parents=True, exist_ok=False)
     graph_dir.mkdir()
     try:
-        for input_path, cache in loaded:
+        # Stream one cache at a time. Attention payloads are large enough that
+        # retaining the full snapshot in a Python list can exhaust host RAM.
+        for input_path in paths:
+            cache = torch.load(input_path, map_location="cpu", weights_only=True)
+            if not isinstance(cache, dict):
+                raise ValueError(f"cache is not a tensor dictionary: {input_path}")
             graph, labels = build_label_free_graph(cache, tau=tau)
+            if graph["response_id"] in response_ids:
+                raise ValueError(f"duplicate response_id: {graph['response_id']}")
+            response_ids.add(graph["response_id"])
+            source_ids.add(graph["source_id"])
             graph_name = f"{input_path.stem}.pt"
             graph_path = graph_dir / graph_name
             torch.save(graph, graph_path)
-            partition = roles[graph["source_id"]]
             index_rows.append(
                 {
                     "response_id": graph["response_id"],
                     "source_id": graph["source_id"],
-                    "partition": partition,
                     "graph_path": f"graphs/{graph_name}",
                     "nodes": int(graph["node_attention"].size(0)),
                     "hyperedges": int(graph["edge_layer"].numel()),
@@ -296,6 +284,15 @@ def prepare_partial_cache(
             )
             label_rows.append(labels)
             layouts.add((int(graph["num_layers"]), int(graph["num_heads"])))
+            del cache, graph
+        roles = _source_partitions(
+            source_ids,
+            validation_fraction=validation_fraction,
+            test_fraction=test_fraction,
+            seed=seed,
+        )
+        for row in index_rows:
+            row["partition"] = roles[row["source_id"]]
         if len(layouts) != 1:
             raise ValueError(f"attention caches use inconsistent layouts: {layouts}")
         _atomic_write(destination / "index.jsonl", _json_lines(index_rows))
