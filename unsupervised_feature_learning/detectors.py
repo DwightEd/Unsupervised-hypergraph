@@ -223,6 +223,171 @@ class ShrinkageMahalanobisDetector:
         return detector
 
 
+class DirectionalRobustEnsembleDetector:
+    """Group-balanced one-sided robust deviations from an unlabeled reference.
+
+    Directions and feature groups are part of a frozen research recipe.  ``fit``
+    only estimates coordinate medians and MAD scales; it never accepts labels.
+    """
+
+    detector_type = "directional-robust-ensemble"
+
+    def __init__(
+        self,
+        *,
+        feature_indices: torch.Tensor,
+        directions: torch.Tensor,
+        group_ids: torch.Tensor,
+        feature_names: tuple[str, ...],
+        group_names: tuple[str, ...],
+        recipe_id: str,
+        eps: float = 1e-5,
+    ):
+        if not math.isfinite(float(eps)) or eps <= 0:
+            raise ValueError("eps must be positive and finite")
+        raw_indices = torch.as_tensor(feature_indices).detach().cpu().flatten()
+        if raw_indices.numel() == 0 or bool((raw_indices != raw_indices.round()).any()):
+            raise ValueError("feature_indices must contain integers")
+        indices = raw_indices.to(torch.long)
+        direction_values = _vector(directions, "directions")
+        raw_group_ids = torch.as_tensor(group_ids).detach().cpu().flatten()
+        if raw_group_ids.numel() == 0 or bool(
+            (raw_group_ids != raw_group_ids.round()).any()
+        ):
+            raise ValueError("group_ids must contain integers")
+        groups = raw_group_ids.to(torch.long)
+        count = indices.numel()
+        if direction_values.numel() != count or groups.numel() != count:
+            raise ValueError("directional detector vectors must have equal length")
+        if len(feature_names) != count or len(set(feature_names)) != count:
+            raise ValueError("feature_names must be unique and match feature_indices")
+        if bool((indices < 0).any()) or torch.unique(indices).numel() != count:
+            raise ValueError("feature_indices must be unique and non-negative")
+        if bool((direction_values.abs() != 1.0).any()):
+            raise ValueError("directions must contain only -1 or +1")
+        if bool((groups < 0).any()):
+            raise ValueError("group_ids must be non-negative")
+        unique_groups = torch.unique(groups, sorted=True)
+        expected_groups = torch.arange(unique_groups.numel(), dtype=torch.long)
+        if not torch.equal(unique_groups, expected_groups):
+            raise ValueError("group_ids must be contiguous from zero")
+        if len(group_names) != unique_groups.numel() or len(set(group_names)) != len(
+            group_names
+        ):
+            raise ValueError("group_names must be unique and match group_ids")
+        if not recipe_id or not isinstance(recipe_id, str):
+            raise ValueError("recipe_id must be a non-empty string")
+
+        self.eps = float(eps)
+        self.feature_indices = indices
+        self.directions = direction_values
+        self.group_ids = groups
+        self.feature_names = tuple(str(name) for name in feature_names)
+        self.group_names = tuple(str(name) for name in group_names)
+        self.recipe_id = recipe_id
+        self.input_dimension: int | None = None
+        self.location: torch.Tensor | None = None
+        self.scale: torch.Tensor | None = None
+
+    def fit(self, features: torch.Tensor) -> DirectionalRobustEnsembleDetector:
+        values = _matrix(features)
+        if int(self.feature_indices.max()) >= values.size(1):
+            raise ValueError("feature index exceeds the input dimension")
+        selected = values[:, self.feature_indices]
+        self.location, self.scale = _robust_location_scale(selected, self.eps)
+        self.input_dimension = int(values.size(1))
+        return self
+
+    def _oriented_deviations(self, features: torch.Tensor) -> torch.Tensor:
+        if self.location is None or self.scale is None or self.input_dimension is None:
+            raise RuntimeError("detector must be fitted before scoring")
+        values = _matrix(features)
+        if values.size(1) != self.input_dimension:
+            raise ValueError("feature dimension does not match fitted detector")
+        selected = values[:, self.feature_indices]
+        standardized = (selected - self.location) / self.scale
+        return (standardized * self.directions).clamp_min(0.0)
+
+    def score_components(self, features: torch.Tensor) -> dict[str, torch.Tensor]:
+        oriented = self._oriented_deviations(features)
+        result = {}
+        for group_index, group_name in enumerate(self.group_names):
+            group_values = oriented[:, self.group_ids == group_index]
+            score = group_values.square().mean(dim=1).sqrt()
+            result[group_name] = _finite_float32(
+                score,
+                f"directional component {group_name}",
+            )
+        return result
+
+    def score_samples(self, features: torch.Tensor) -> torch.Tensor:
+        components = self.score_components(features)
+        stacked = torch.stack(
+            [components[name].to(torch.float64) for name in self.group_names],
+            dim=1,
+        )
+        return _finite_float32(
+            stacked.mean(dim=1),
+            "directional robust ensemble scoring",
+        )
+
+    def state_dict(self) -> dict[str, Any]:
+        if self.location is None or self.scale is None or self.input_dimension is None:
+            raise RuntimeError("cannot serialize an unfitted detector")
+        return {
+            "eps": self.eps,
+            "feature_indices": self.feature_indices,
+            "directions": self.directions,
+            "group_ids": self.group_ids,
+            "feature_names": list(self.feature_names),
+            "group_names": list(self.group_names),
+            "recipe_id": self.recipe_id,
+            "input_dimension": self.input_dimension,
+            "location": self.location,
+            "scale": self.scale,
+        }
+
+    @classmethod
+    def from_state_dict(
+        cls,
+        state: dict[str, Any],
+    ) -> DirectionalRobustEnsembleDetector:
+        expected = {
+            "eps",
+            "feature_indices",
+            "directions",
+            "group_ids",
+            "feature_names",
+            "group_names",
+            "recipe_id",
+            "input_dimension",
+            "location",
+            "scale",
+        }
+        if set(state) != expected:
+            raise ValueError("invalid directional robust ensemble detector state")
+        detector = cls(
+            eps=float(state["eps"]),
+            feature_indices=torch.as_tensor(state["feature_indices"]),
+            directions=torch.as_tensor(state["directions"]),
+            group_ids=torch.as_tensor(state["group_ids"]),
+            feature_names=tuple(state["feature_names"]),
+            group_names=tuple(state["group_names"]),
+            recipe_id=str(state["recipe_id"]),
+        )
+        input_dimension = int(state["input_dimension"])
+        if input_dimension <= int(detector.feature_indices.max()):
+            raise ValueError("invalid directional detector input dimension")
+        detector.input_dimension = input_dimension
+        detector.location = _vector(state["location"], "location")
+        detector.scale = _vector(state["scale"], "scale")
+        if detector.location.numel() != detector.feature_indices.numel() or (
+            detector.scale.shape != detector.location.shape
+        ) or bool((detector.scale <= 0).any()):
+            raise ValueError("invalid directional detector scaler dimensions")
+        return detector
+
+
 class QuantileCalibrator:
     """Unlabeled score threshold fitted on a separate calibration reference."""
 
@@ -253,15 +418,22 @@ class QuantileCalibrator:
 def detector_from_state(
     detector_type: str,
     state: dict[str, Any],
-) -> RobustDiagonalDetector | ShrinkageMahalanobisDetector:
+) -> (
+    RobustDiagonalDetector
+    | ShrinkageMahalanobisDetector
+    | DirectionalRobustEnsembleDetector
+):
     if detector_type == RobustDiagonalDetector.detector_type:
         return RobustDiagonalDetector.from_state_dict(state)
     if detector_type == ShrinkageMahalanobisDetector.detector_type:
         return ShrinkageMahalanobisDetector.from_state_dict(state)
+    if detector_type == DirectionalRobustEnsembleDetector.detector_type:
+        return DirectionalRobustEnsembleDetector.from_state_dict(state)
     raise ValueError(f"unknown detector type: {detector_type}")
 
 
 __all__ = [
+    "DirectionalRobustEnsembleDetector",
     "QuantileCalibrator",
     "RobustDiagonalDetector",
     "ShrinkageMahalanobisDetector",
