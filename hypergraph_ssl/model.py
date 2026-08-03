@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from .batch import HypergraphBatch
@@ -94,7 +93,7 @@ def _graph_max(values: torch.Tensor, graph_ids: torch.Tensor, count: int) -> tor
     output = values.new_full((count, values.size(1)), -torch.inf)
     indices = graph_ids.unsqueeze(1).expand_as(values)
     output.scatter_reduce_(0, indices, values, reduce="amax", include_self=True)
-    return output
+    return torch.where(torch.isfinite(output), output, torch.zeros_like(output))
 
 
 class WeightedHypergraphEncoder(nn.Module):
@@ -141,9 +140,18 @@ class WeightedHypergraphEncoder(nn.Module):
         self.message_passing = nn.ModuleList(
             [WeightedHypergraphLayer(hidden_dim, dropout) for _ in range(message_passing_steps)]
         )
-        self.token_projection = nn.Linear(hidden_dim, embedding_dim)
+        self.graph_context_projection = nn.Sequential(
+            nn.Linear(hidden_dim * 6, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+        self.token_projection = nn.Sequential(
+            nn.Linear(hidden_dim * 4, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, embedding_dim),
+        )
         self.graph_projection = nn.Sequential(
-            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, embedding_dim),
         )
@@ -183,21 +191,45 @@ class WeightedHypergraphEncoder(nn.Module):
         for layer in self.message_passing:
             node, edge = layer(node, edge, batch.incidence_index, weights)
 
+        prompt_mask = ~batch.response_mask
+        prompt_node = node[prompt_mask]
+        prompt_graph = batch.node_graph[prompt_mask]
+        prompt_mean = _graph_mean(prompt_node, prompt_graph, batch.num_graphs)
+        prompt_max = _graph_max(prompt_node, prompt_graph, batch.num_graphs)
+
         response_node = node[batch.response_mask]
         response_graph = batch.node_graph[batch.response_mask]
         response_mean = _graph_mean(response_node, response_graph, batch.num_graphs)
         response_max = _graph_max(response_node, response_graph, batch.num_graphs)
+        edge_mean = _graph_mean(edge, batch.edge_graph, batch.num_graphs)
+        edge_max = _graph_max(edge, batch.edge_graph, batch.num_graphs)
+        graph_context = self.graph_context_projection(
+            torch.cat(
+                [
+                    prompt_mean,
+                    prompt_max,
+                    response_mean,
+                    response_max,
+                    edge_mean,
+                    edge_max,
+                ],
+                dim=1,
+            )
+        )
+        token_context = torch.cat(
+            [
+                response_node,
+                prompt_mean[response_graph],
+                response_mean[response_graph],
+                response_node - response_mean[response_graph],
+            ],
+            dim=1,
+        )
         return EncodedHypergraphs(
             node=node,
             hyperedge=edge,
-            response_token=F.normalize(
-                self.token_projection(response_node),
-                dim=1,
-            ),
-            graph=F.normalize(
-                self.graph_projection(torch.cat([response_mean, response_max], dim=1)),
-                dim=1,
-            ),
+            response_token=self.token_projection(token_context),
+            graph=self.graph_projection(graph_context),
         )
 
     def reconstruct_incidence(

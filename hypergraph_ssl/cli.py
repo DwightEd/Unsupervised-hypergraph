@@ -106,6 +106,10 @@ def _train(args: argparse.Namespace) -> None:
         mask_probability=args.mask_probability,
         consistency_weight=args.consistency_weight,
         variance_weight=args.variance_weight,
+        covariance_weight=args.covariance_weight,
+        local_global_weight=args.local_global_weight,
+        local_global_temperature=args.local_global_temperature,
+        variance_queue_size=args.variance_queue_size,
         gradient_clip=args.gradient_clip,
         seed=args.seed,
     )
@@ -135,6 +139,17 @@ def _train(args: argparse.Namespace) -> None:
         "best_epoch": result.best_epoch,
         "best_validation_loss": result.best_validation_loss,
         "epochs_ran": len(result.history),
+        "optimizer_steps": result.optimizer_steps,
+        "parameter_update_l2": result.parameter_update_l2,
+        "final_train_effective_batch_size": result.history[-1][
+            "train_effective_batch_size"
+        ],
+        "final_train_singleton_batch_fraction": result.history[-1][
+            "train_singleton_batch_fraction"
+        ],
+        "final_train_queue_reference_mean": result.history[-1][
+            "train_queue_reference_mean"
+        ],
         "message_passing_steps": artifact["model_config"]["message_passing_steps"],
         "cuda_peak_memory_bytes": (
             int(torch.cuda.max_memory_allocated(device)) if device.type == "cuda" else 0
@@ -256,6 +271,10 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--mask-probability", type=float, default=0.2)
     train.add_argument("--consistency-weight", type=float, default=0.1)
     train.add_argument("--variance-weight", type=float, default=0.1)
+    train.add_argument("--covariance-weight", type=float, default=0.01)
+    train.add_argument("--local-global-weight", type=float, default=0.1)
+    train.add_argument("--local-global-temperature", type=float, default=0.2)
+    train.add_argument("--variance-queue-size", type=int, default=256)
     train.add_argument("--gradient-clip", type=float, default=1.0)
     train.set_defaults(func=_train)
 

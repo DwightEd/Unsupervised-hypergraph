@@ -28,6 +28,8 @@ class TrainingConfig:
     consistency_weight: float = 0.1
     variance_weight: float = 0.1
     covariance_weight: float = 0.01
+    local_global_weight: float = 0.1
+    local_global_temperature: float = 0.2
     variance_queue_size: int = 256
     gradient_clip: float = 1.0
     seed: int = 42
@@ -45,8 +47,11 @@ class TrainingConfig:
             self.consistency_weight,
             self.variance_weight,
             self.covariance_weight,
+            self.local_global_weight,
         ) < 0:
             raise ValueError("self-supervised loss weights must be non-negative")
+        if self.local_global_temperature <= 0:
+            raise ValueError("local_global_temperature must be positive")
         if self.variance_queue_size <= 0:
             raise ValueError("variance_queue_size must be positive")
         if self.gradient_clip <= 0:
@@ -99,7 +104,14 @@ def _run_partition(
 ) -> dict[str, float | int]:
     training = optimizer is not None
     model.train(training)
-    loss_names = ("total", "reconstruction", "consistency", "variance", "covariance")
+    loss_names = (
+        "total",
+        "reconstruction",
+        "consistency",
+        "variance",
+        "covariance",
+        "local_global",
+    )
     totals = {name: 0.0 for name in loss_names}
     graph_count = 0
     batch_count = 0
@@ -132,6 +144,8 @@ def _run_partition(
                 consistency_weight=config.consistency_weight,
                 variance_weight=config.variance_weight,
                 covariance_weight=config.covariance_weight,
+                local_global_weight=config.local_global_weight,
+                local_global_temperature=config.local_global_temperature,
                 reference_embeddings=queue.values(),
                 generator=generator,
             )

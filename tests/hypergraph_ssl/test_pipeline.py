@@ -120,7 +120,7 @@ def test_checkpoint_round_trip_preserves_encoder_outputs(tmp_path):
         max_batch_incidences=20,
     )
 
-    assert artifact["schema"] == "hypergraph-ssl-encoder-checkpoint-v1"
+    assert artifact["schema"] == "hypergraph-ssl-encoder-checkpoint-v2"
     assert torch.equal(before.response, after.response)
     assert torch.equal(before.token, after.token)
 

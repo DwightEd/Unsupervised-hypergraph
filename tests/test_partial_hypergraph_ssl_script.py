@@ -19,3 +19,7 @@ def test_partial_hypergraph_ssl_script_runs_label_separated_stages():
     train_block = content[positions[1] : positions[2]]
     assert "evaluation_labels" not in train_block
     assert '--message-passing-steps "$MESSAGE_PASSING_STEPS"' in train_block
+    assert '--covariance-weight "$COVARIANCE_WEIGHT"' in train_block
+    assert '--local-global-weight "$LOCAL_GLOBAL_WEIGHT"' in train_block
+    assert '--local-global-temperature "$LOCAL_GLOBAL_TEMPERATURE"' in train_block
+    assert '--variance-queue-size "$VARIANCE_QUEUE_SIZE"' in train_block

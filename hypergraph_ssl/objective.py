@@ -18,6 +18,7 @@ class SelfSupervisedLoss:
     consistency: torch.Tensor
     variance: torch.Tensor
     covariance: torch.Tensor
+    local_global: torch.Tensor
     queue_embeddings: torch.Tensor
 
 
@@ -76,6 +77,23 @@ def _with_reference(
     return torch.cat([embeddings, reference_embeddings.detach()], dim=0)
 
 
+def _local_global_loss(
+    token_embeddings: torch.Tensor,
+    graph_embeddings: torch.Tensor,
+    token_graph: torch.Tensor,
+    reference_embeddings: torch.Tensor | None,
+    *,
+    temperature: float,
+) -> torch.Tensor:
+    candidates = _with_reference(graph_embeddings, reference_embeddings)
+    if candidates.size(0) < 2:
+        return token_embeddings.new_zeros(())
+    token_unit = F.normalize(token_embeddings, dim=1)
+    candidate_unit = F.normalize(candidates, dim=1)
+    logits = token_unit @ candidate_unit.T / temperature
+    return F.cross_entropy(logits, token_graph)
+
+
 def self_supervised_loss(
     model: WeightedHypergraphEncoder,
     batch: HypergraphBatch,
@@ -84,11 +102,20 @@ def self_supervised_loss(
     consistency_weight: float = 0.1,
     variance_weight: float = 0.1,
     covariance_weight: float = 0.01,
+    local_global_weight: float = 0.1,
+    local_global_temperature: float = 0.2,
     reference_embeddings: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
 ) -> SelfSupervisedLoss:
-    if min(consistency_weight, variance_weight, covariance_weight) < 0:
+    if min(
+        consistency_weight,
+        variance_weight,
+        covariance_weight,
+        local_global_weight,
+    ) < 0:
         raise ValueError("loss weights must be non-negative")
+    if local_global_temperature <= 0:
+        raise ValueError("local_global_temperature must be positive")
     masked_first, selected_first = mask_incidence_weights(
         batch.incidence_weight,
         probability=mask_probability,
@@ -122,11 +149,29 @@ def self_supervised_loss(
     covariance = 0.5 * (
         _covariance_loss(first_population) + _covariance_loss(second_population)
     )
+    response_graph = batch.node_graph[batch.response_mask]
+    local_global = 0.5 * (
+        _local_global_loss(
+            first.response_token,
+            first.graph,
+            response_graph,
+            reference_embeddings,
+            temperature=local_global_temperature,
+        )
+        + _local_global_loss(
+            second.response_token,
+            second.graph,
+            response_graph,
+            reference_embeddings,
+            temperature=local_global_temperature,
+        )
+    )
     total = (
         reconstruction
         + consistency_weight * consistency
         + variance_weight * variance
         + covariance_weight * covariance
+        + local_global_weight * local_global
     )
     return SelfSupervisedLoss(
         total=total,
@@ -134,6 +179,7 @@ def self_supervised_loss(
         consistency=consistency,
         variance=variance,
         covariance=covariance,
+        local_global=local_global,
         queue_embeddings=(0.5 * (first.graph + second.graph)).detach(),
     )
 

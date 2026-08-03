@@ -82,6 +82,10 @@ fi
   --mask-probability "$MASK_PROBABILITY" \
   --consistency-weight "$CONSISTENCY_WEIGHT" \
   --variance-weight "$VARIANCE_WEIGHT" \
+  --covariance-weight "$COVARIANCE_WEIGHT" \
+  --local-global-weight "$LOCAL_GLOBAL_WEIGHT" \
+  --local-global-temperature "$LOCAL_GLOBAL_TEMPERATURE" \
+  --variance-queue-size "$VARIANCE_QUEUE_SIZE" \
   --gradient-clip "$GRADIENT_CLIP"
 
 "$PYTHON_BIN" -m hypergraph_ssl fit-mixture \

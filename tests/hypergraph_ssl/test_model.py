@@ -100,6 +100,49 @@ def test_zero_message_passing_is_a_true_structure_deletion_ablation():
     assert torch.equal(first, second)
 
 
+def test_hierarchical_graph_pooling_uses_prompt_context_without_message_passing():
+    original = _graph()
+    changed_prompt = copy.deepcopy(original)
+    changed_prompt["node_attention"][:2] += 3.0
+    model = WeightedHypergraphEncoder(
+        node_input_dim=2,
+        attention_layers=1,
+        attention_heads=2,
+        hidden_dim=12,
+        embedding_dim=6,
+        message_passing_steps=0,
+        dropout=0.0,
+    )
+    model.eval()
+
+    first = model.encode(collate_graphs([original]))
+    second = model.encode(collate_graphs([changed_prompt]))
+
+    assert not torch.equal(first.graph, second.graph)
+    assert not torch.equal(first.response_token, second.response_token)
+
+
+def test_hierarchical_graph_pooling_uses_hyperedge_context_without_message_passing():
+    original = _graph()
+    changed_edges = copy.deepcopy(original)
+    changed_edges["edge_head"] = torch.tensor([1, 1])
+    model = WeightedHypergraphEncoder(
+        node_input_dim=2,
+        attention_layers=1,
+        attention_heads=2,
+        hidden_dim=12,
+        embedding_dim=6,
+        message_passing_steps=0,
+        dropout=0.0,
+    )
+    model.eval()
+
+    first = model.encode(collate_graphs([original])).graph
+    second = model.encode(collate_graphs([changed_edges])).graph
+
+    assert not torch.equal(first, second)
+
+
 def test_masked_reconstruction_backpropagates_without_labels():
     torch.manual_seed(11)
     batch = collate_graphs([_graph(), _graph("r1")])
@@ -159,6 +202,43 @@ def test_single_graph_uses_reference_embeddings_for_noncollapse():
     assert loss.variance > 0
     assert loss.covariance > 0
     assert loss.queue_embeddings.shape == (1, 8)
+
+
+def test_local_global_objective_trains_token_projection_with_queue_negatives():
+    torch.manual_seed(31)
+    batch = collate_graphs([_graph()])
+    model = WeightedHypergraphEncoder(
+        node_input_dim=2,
+        attention_layers=1,
+        attention_heads=2,
+        hidden_dim=16,
+        embedding_dim=8,
+        message_passing_steps=1,
+        dropout=0.0,
+    )
+
+    loss = self_supervised_loss(
+        model,
+        batch,
+        mask_probability=0.5,
+        consistency_weight=0.1,
+        variance_weight=0.1,
+        covariance_weight=0.1,
+        local_global_weight=0.2,
+        local_global_temperature=0.2,
+        reference_embeddings=torch.randn(4, 8),
+        generator=torch.Generator().manual_seed(37),
+    )
+    loss.total.backward()
+
+    token_gradients = [
+        parameter.grad
+        for parameter in model.token_projection.parameters()
+        if parameter.grad is not None
+    ]
+    assert loss.local_global > 0
+    assert token_gradients
+    assert any(bool((gradient != 0).any()) for gradient in token_gradients)
 
 
 def test_mask_probability_one_hides_every_incidence_weight():

@@ -13,7 +13,7 @@ from .model import WeightedHypergraphEncoder
 from .training import TrainingConfig, TrainingResult
 
 
-CHECKPOINT_SCHEMA = "hypergraph-ssl-encoder-checkpoint-v1"
+CHECKPOINT_SCHEMA = "hypergraph-ssl-encoder-checkpoint-v2"
 
 
 def _atomic_torch_save(path: Path, value: Any) -> None:
