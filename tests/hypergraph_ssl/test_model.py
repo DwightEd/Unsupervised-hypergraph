@@ -131,6 +131,36 @@ def test_masked_reconstruction_backpropagates_without_labels():
     )
 
 
+def test_single_graph_uses_reference_embeddings_for_noncollapse():
+    torch.manual_seed(17)
+    batch = collate_graphs([_graph()])
+    model = WeightedHypergraphEncoder(
+        node_input_dim=2,
+        attention_layers=1,
+        attention_heads=2,
+        hidden_dim=16,
+        embedding_dim=8,
+        message_passing_steps=1,
+        dropout=0.0,
+    )
+    reference = torch.randn(4, 8)
+
+    loss = self_supervised_loss(
+        model,
+        batch,
+        mask_probability=0.5,
+        consistency_weight=0.1,
+        variance_weight=0.1,
+        covariance_weight=0.1,
+        reference_embeddings=reference,
+        generator=torch.Generator().manual_seed(19),
+    )
+
+    assert loss.variance > 0
+    assert loss.covariance > 0
+    assert loss.queue_embeddings.shape == (1, 8)
+
+
 def test_mask_probability_one_hides_every_incidence_weight():
     weights = torch.tensor([0.1, 0.2, 0.3])
     masked, selected = mask_incidence_weights(

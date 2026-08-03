@@ -163,6 +163,51 @@ def test_fit_encoder_runs_label_free_epoch_and_restores_best_state(tmp_path):
     )
 
 
+def test_singleton_microbatches_activate_queue_noncollapse_and_report_diagnostics(
+    tmp_path,
+):
+    torch.manual_seed(23)
+    store = _prepared_store(tmp_path)
+    model = WeightedHypergraphEncoder(
+        node_input_dim=2,
+        attention_layers=1,
+        attention_heads=2,
+        hidden_dim=16,
+        embedding_dim=8,
+        message_passing_steps=1,
+        dropout=0.0,
+    )
+
+    result = fit_encoder(
+        model,
+        store,
+        device=torch.device("cpu"),
+        config=TrainingConfig(
+            epochs=1,
+            patience=1,
+            batch_size=4,
+            max_batch_incidences=6,
+            learning_rate=1e-3,
+            mask_probability=0.5,
+            consistency_weight=0.1,
+            variance_weight=0.1,
+            covariance_weight=0.1,
+            variance_queue_size=8,
+            seed=29,
+        ),
+    )
+
+    metrics = result.history[0]
+    assert metrics["train_singleton_batch_fraction"] == 1.0
+    assert metrics["train_effective_batch_size"] == 1.0
+    assert metrics["train_optimizer_steps"] == 2
+    assert metrics["train_queue_reference_mean"] > 0
+    assert metrics["train_variance"] > 0
+    assert metrics["train_covariance"] > 0
+    assert result.parameter_update_l2 > 0
+    assert result.optimizer_steps == 2
+
+
 def test_seed_is_applied_before_model_initialization():
     seed_everything(19, torch.device("cpu"))
     first = WeightedHypergraphEncoder(

@@ -17,6 +17,8 @@ class SelfSupervisedLoss:
     reconstruction: torch.Tensor
     consistency: torch.Tensor
     variance: torch.Tensor
+    covariance: torch.Tensor
+    queue_embeddings: torch.Tensor
 
 
 def mask_incidence_weights(
@@ -54,6 +56,26 @@ def _variance_loss(embeddings: torch.Tensor) -> torch.Tensor:
     return F.relu(1.0 - standard_deviation).mean()
 
 
+def _covariance_loss(embeddings: torch.Tensor) -> torch.Tensor:
+    if embeddings.size(0) < 2:
+        return embeddings.new_zeros(())
+    centered = embeddings - embeddings.mean(dim=0)
+    covariance = centered.T @ centered / (embeddings.size(0) - 1)
+    covariance.fill_diagonal_(0.0)
+    return covariance.square().sum() / embeddings.size(1)
+
+
+def _with_reference(
+    embeddings: torch.Tensor,
+    reference_embeddings: torch.Tensor | None,
+) -> torch.Tensor:
+    if reference_embeddings is None or reference_embeddings.numel() == 0:
+        return embeddings
+    if reference_embeddings.ndim != 2 or reference_embeddings.size(1) != embeddings.size(1):
+        raise ValueError("reference embeddings do not align with graph embeddings")
+    return torch.cat([embeddings, reference_embeddings.detach()], dim=0)
+
+
 def self_supervised_loss(
     model: WeightedHypergraphEncoder,
     batch: HypergraphBatch,
@@ -61,9 +83,11 @@ def self_supervised_loss(
     mask_probability: float = 0.2,
     consistency_weight: float = 0.1,
     variance_weight: float = 0.1,
+    covariance_weight: float = 0.01,
+    reference_embeddings: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
 ) -> SelfSupervisedLoss:
-    if consistency_weight < 0 or variance_weight < 0:
+    if min(consistency_weight, variance_weight, covariance_weight) < 0:
         raise ValueError("loss weights must be non-negative")
     masked_first, selected_first = mask_incidence_weights(
         batch.incidence_weight,
@@ -90,13 +114,27 @@ def self_supervised_loss(
         )
     )
     consistency = (1.0 - F.cosine_similarity(first.graph, second.graph)).mean()
-    variance = 0.5 * (_variance_loss(first.graph) + _variance_loss(second.graph))
-    total = reconstruction + consistency_weight * consistency + variance_weight * variance
+    first_population = _with_reference(first.graph, reference_embeddings)
+    second_population = _with_reference(second.graph, reference_embeddings)
+    variance = 0.5 * (
+        _variance_loss(first_population) + _variance_loss(second_population)
+    )
+    covariance = 0.5 * (
+        _covariance_loss(first_population) + _covariance_loss(second_population)
+    )
+    total = (
+        reconstruction
+        + consistency_weight * consistency
+        + variance_weight * variance
+        + covariance_weight * covariance
+    )
     return SelfSupervisedLoss(
         total=total,
         reconstruction=reconstruction,
         consistency=consistency,
         variance=variance,
+        covariance=covariance,
+        queue_embeddings=(0.5 * (first.graph + second.graph)).detach(),
     )
 
 
